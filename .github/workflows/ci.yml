@@ -28,7 +28,7 @@ jobs:
           fi
 
       - name: Run unit tests
-        run: npx tsx --test src/utils/academicUtils.test.ts
+        run: npx tsx --test src/utils/academicUtils.test.ts src/utils/driveSyncUtils.test.ts
 
       - name: Type-check
         run: npm run lint

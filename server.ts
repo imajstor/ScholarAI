@@ -9,7 +9,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const isProduction = process.env.NODE_ENV === 'production';
+const distDir = path.resolve(__dirname, 'dist');
+const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+const isProduction =
+  process.env.NODE_ENV === 'production' ||
+  (hasBuiltDist && process.env.NODE_ENV !== 'development' && process.env.DISABLE_HMR !== 'true');
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -1087,7 +1091,6 @@ async function startServer() {
   });
 
   if (isProduction) {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
