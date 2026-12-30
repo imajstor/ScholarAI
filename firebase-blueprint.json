@@ -1,0 +1,362 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private academic workspace user profile (owner-only PII isolation).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name shown in the workspace header."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified email address (strictly owner-only)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "TopicFolder": {
+      "title": "TopicFolder",
+      "description": "Virtual hierarchical research topic folder owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sanitized document identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Folder display name."
+        },
+        "parentId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional parent folder ID (empty string for root)."
+        },
+        "color": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^#[0-9A-Fa-f]{3,8}$",
+          "description": "Hex color swatch for folder and graph nodes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when folder was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["id", "ownerId", "name", "parentId", "color", "createdAt", "updatedAt"]
+    },
+    "Paper": {
+      "title": "Paper",
+      "description": "Academic publication metadata, tags, notes, and optional AI brief stored in a user's cloud library.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sanitized document identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "folderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the topic folder containing this paper."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Publication title."
+        },
+        "authors": {
+          "type": "array",
+          "description": "Bounded list of author objects (max 50)."
+        },
+        "year": {
+          "type": "number",
+          "description": "Publication year (1000..2100)."
+        },
+        "venue": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Journal, conference, or preprint server name."
+        },
+        "doi": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional normalized DOI."
+        },
+        "volume": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional volume string."
+        },
+        "issue": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional issue string."
+        },
+        "pages": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional page range."
+        },
+        "abstract": {
+          "type": "string",
+          "maxLength": 12000,
+          "description": "Paper abstract text."
+        },
+        "citationCount": {
+          "type": "number",
+          "description": "Citation count (>= 0)."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["openalex", "crossref", "europepmc", "semanticscholar", "scopus", "wos", "bibtex", "pdf", "manual"],
+          "description": "Origin database identifier."
+        },
+        "pdfUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional open-access PDF URL."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional publisher landing page URL."
+        },
+        "isOpenAccess": {
+          "type": "boolean",
+          "description": "Whether open access PDF is available."
+        },
+        "isNew": {
+          "type": "boolean",
+          "description": "Whether the newly added paper has not yet been opened in the Reader."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Bounded custom tags array (max 25)."
+        },
+        "concepts": {
+          "type": "array",
+          "description": "Bounded extracted topic concepts (max 25)."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Personal reading notes."
+        },
+        "crawlDepth": {
+          "type": "number",
+          "description": "Reference crawl depth hop (0..5)."
+        },
+        "addedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp string when added to library."
+        },
+        "summary": {
+          "type": "object",
+          "description": "Optional structured AI summary brief."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved to Firestore."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last cloud update."
+        }
+      },
+      "required": ["id", "ownerId", "folderId", "title", "authors", "year", "venue", "abstract", "citationCount", "source", "tags", "addedAt", "createdAt", "updatedAt"]
+    },
+    "GraphEdge": {
+      "title": "GraphEdge",
+      "description": "Directed citation or similarity edge between two papers in a user's knowledge graph.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sanitized document identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Source paper ID."
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target paper ID."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["citation", "similarity"],
+          "description": "Edge relationship type."
+        },
+        "weight": {
+          "type": "number",
+          "description": "Normalized edge weight (0..100)."
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional short edge label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when edge was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["id", "ownerId", "source", "target", "type", "weight", "createdAt", "updatedAt"]
+    },
+    "WorkspacePreferences": {
+      "title": "WorkspacePreferences",
+      "description": "Non-secret per-user workspace UI preferences (no API keys stored here).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "defaultBibStyle": {
+          "type": "string",
+          "enum": ["apa7", "mla9", "chicago", "ieee", "harvard", "mdpi"],
+          "description": "Preferred bibliography citation format."
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "UI color scheme preference."
+        },
+        "demoMode": {
+          "type": "boolean",
+          "description": "Whether Demo/Mock search mode is toggled."
+        },
+        "autoCategorizeOnIngest": {
+          "type": "boolean",
+          "description": "Auto-categorize papers on ingest."
+        },
+        "activeSources": {
+          "type": "array",
+          "description": "Selected academic search sources (max 10)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["ownerId", "defaultBibStyle", "theme", "demoMode", "autoCategorizeOnIngest", "activeSources", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile document (strictly owner-only)."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/TopicFolder" },
+      "description": "User's virtual hierarchical topic folders."
+    },
+    "/users/{userId}/papers/{paperId}": {
+      "schema": { "$ref": "#/entities/Paper" },
+      "description": "User's saved academic publications and metadata."
+    },
+    "/users/{userId}/edges/{edgeId}": {
+      "schema": { "$ref": "#/entities/GraphEdge" },
+      "description": "User's knowledge-graph citation and similarity edges."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/WorkspacePreferences" },
+      "description": "User's non-secret UI preferences (doc ID: workspace)."
+    }
+  }
+}

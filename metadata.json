@@ -1,0 +1,6 @@
+{
+  "name": "ScholarGraph",
+  "description": "Academic literature discovery, AI summarization, reference management, and interactive citation knowledge-graph workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
