@@ -6,11 +6,11 @@ Private academic literature discovery, PDF indexing, AI summarization, and ego-n
 
 - **Mandatory Authentication & Private Workspace**: Requires Google Sign-In via Firebase Auth before accessing the app. No predefined demo database is loaded — each account starts with a clean `Unfiled / Inbox` workspace synced to Cloud Firestore.
 - **Multi-Source Search & Import**: Search OpenAlex, Crossref, Europe PMC, and optional Semantic Scholar/Scopus/WoS connectors. Import papers via DOI enrichment, BibTeX, or PDF upload with 3-source autofill (AI extraction from PDF, DOI lookup, or OpenAlex match picker) and full manual metadata editing.
-- **Automatic PDF Attachment & Full-Text Indexing**: Open-access PDFs are automatically downloaded when available and stored locally in IndexedDB alongside searchable plain text extracted from the PDF. PDF badges appear **gray** when an external PDF link is available and **green** once attached locally.
+- **Automatic PDF Attachment & Full-Text Indexing**: Open-access PDFs are automatically downloaded when available (and any PDF downloaded from the web is automatically saved to your local database) alongside searchable plain text extracted from the PDF. PDF badges appear **gray** when an external PDF link is available and **green** once attached locally.
 - **AI Summaries & Batch Processing**: Generate structured literature briefs per paper or run a batch **Scan & Summarize by AI** pass in **Settings** for every paper missing a summary (with progress tracking, Stop button, and rate-limit protection).
 - **Reports**: Export **Reading Notes Report** and **Summary Report** (By Paper or By Topic) in HTML, Markdown, plain text, or CSV.
 - **Focused Ego-Network Knowledge Graph**: Interactive D3 citation graph centered on a single selected paper, showing connected nodes up to `n` hops away (`1`–`6`, default `3`).
-- **Complete Backup & Restore (v2)**: Export and import full JSON backups containing papers, folders, citation edges, settings, extracted PDF texts, and optionally embedded local PDFs. Restoring a backup updates IndexedDB and syncs to Firestore when signed in.
+- **Complete Database Export & Import (.zip)**: Export and import the entire database as a single `.zip` archive from **Settings** (`database.json`, `pdf_texts.json`, and optionally binary PDFs in `pdfs/`). Importing restores IndexedDB and syncs metadata to Firestore when signed in. Legacy JSON backups are also accepted.
 
 ## Tech Stack
 

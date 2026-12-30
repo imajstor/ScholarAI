@@ -54,6 +54,7 @@ export async function loadWorkspaceState(): Promise<{
   papers: Paper[];
   folders: TopicFolder[];
   edges: GraphEdge[];
+  updatedAt: string | null;
 }> {
   try {
     const db = await openDatabase();
@@ -68,12 +69,14 @@ export async function loadWorkspaceState(): Promise<{
             papers: dedupeById(result.papers),
             folders: result.folders.length > 0 ? dedupeById(result.folders) : [INBOX_FOLDER],
             edges: Array.isArray(result.edges) ? dedupeById(result.edges) : [],
+            updatedAt: typeof result.updatedAt === 'string' ? result.updatedAt : null,
           });
         } else {
           resolve({
             papers: [],
             folders: [INBOX_FOLDER],
             edges: [],
+            updatedAt: null,
           });
         }
       };
@@ -84,6 +87,7 @@ export async function loadWorkspaceState(): Promise<{
       papers: [],
       folders: [INBOX_FOLDER],
       edges: [],
+      updatedAt: null,
     };
   }
 }

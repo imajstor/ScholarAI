@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   BookOpen,
+  Cloud,
   FileText,
-  LogIn,
+  HardDrive,
   Moon,
   Network,
   PanelLeft,
   PanelLeftClose,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -15,10 +18,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import type { User } from 'firebase/auth';
 import type {
   AppSettings,
-  BackupPdfFile,
   BibliographyStyle,
   CrawlConfig,
   CrawlProgress,
@@ -26,17 +28,15 @@ import type {
   Paper,
   SearchSource,
   TopicFolder,
-  WorkspaceBackup,
   WorkspaceTab,
 } from './types/scholar';
 import {
   INBOX_FOLDER,
-  base64ToBlob,
-  blobToBase64,
   deletePdfBlob,
   deletePdfText,
   getAllPdfBlobs,
   getAllPdfTexts,
+  getPdfBlob,
   loadSettings,
   loadWorkspaceState,
   savePdfBlob,
@@ -48,38 +48,60 @@ import {
   downloadOaPdfBlob,
   downloadSinglePdf,
   enrichPaperFromDoi,
-  exportLibraryAsCategorizedZip,
+  exportDatabaseArchiveZip,
   extractReferencesFromPdf,
   fetchAbstractFromDoi,
   fetchCrossrefReferences,
   fetchOpenAlexReferences,
   fetchSemanticScholarReferences,
+  importDatabaseArchiveZip,
   isPlaceholderAbstract,
+  isValidPdfBlob,
   readPdfWithGemini,
+  refreshCitedByForPaper,
   requestGeminiCategorization,
   requestGeminiSummary,
-  triggerFileDownload,
   type DoiEnrichmentResult,
 } from './services/apiClient';
 import {
   categorizePaperFallback,
   dedupeById,
+  formatPdfFilename,
   normalizeDoi,
   stableShortHash,
 } from './utils/academicUtils';
-import { auth, signInWithGoogle, signOutUser } from './services/firebase';
 import {
-  deleteCloudEdge,
-  deleteCloudFolder,
-  deleteCloudPaper,
-  ensureUserProfile,
-  loadCloudWorkspace,
-  saveCloudPreferences,
-  uploadWorkspaceToCloud,
-  upsertCloudEdge,
-  upsertCloudFolder,
-  upsertCloudPaper,
-} from './services/cloudSync';
+  clearAccessToken,
+  getAccessToken,
+  initAuth,
+  signInWithGoogle,
+  signOutUser,
+} from './services/firebase';
+import {
+  DriveAuthError,
+  deleteDriveFile,
+  downloadPdfFromDrive,
+  downloadTextFromDrive,
+  loadDriveWorkspace,
+  renameDriveFile,
+  resetDriveSessionCache,
+  saveDriveLibrary,
+  uploadCompanionTextToDrive,
+  uploadPdfToDrive,
+  uploadTextToDrive,
+} from './services/googleDriveSync';
+import {
+  buildFileIndex,
+  buildUniquePaperBaseNames,
+  formatPaperAssetBaseName,
+  formatPaperMetadataText,
+  formatPaperNotesText,
+  formatPaperSummaryText,
+  isRemoteNewer,
+  mergePapersWithDriveAndLocal,
+  type DriveFileRef,
+  type DriveTextRef,
+} from './utils/driveSyncUtils';
 import { AccountMenu } from './components/AccountMenu';
 import { Sidebar } from './components/Sidebar';
 import { SearchView } from './components/SearchView';
@@ -89,6 +111,8 @@ import { BibliographyView } from './components/BibliographyView';
 import {
   SettingsModal,
   type BatchSummarizeState,
+  type RefreshCitedByState,
+  type ReorganizeProgressState,
 } from './components/SettingsModal';
 import { ImportModal } from './components/ImportModal';
 import { CrawlModal } from './components/CrawlModal';
@@ -127,6 +151,18 @@ const INITIAL_BATCH_STATE: BatchSummarizeState = {
   error: null,
 };
 
+const INITIAL_CITED_BY_STATE: RefreshCitedByState = {
+  running: false,
+  processed: 0,
+  total: 0,
+  currentTitle: '',
+  updatedPapers: 0,
+  newLinks: 0,
+  importedPapers: 0,
+  failed: 0,
+  error: null,
+};
+
 export default function App() {
   const [hydrated, setHydrated] = useState(false);
   const [papers, setPapers] = useState<Paper[]>([]);
@@ -139,6 +175,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [selectedFolderId, setSelectedFolderId] = useState<string | 'all'>('all');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'summarized' | 'new'>('all');
   const [selectedPaperId, setSelectedPaperId] = useState<string | null>(null);
   const [graphFocusPaperId, setGraphFocusPaperId] = useState<string | null>(null);
 
@@ -148,14 +185,18 @@ export default function App() {
   const [summaryReportOpen, setSummaryReportOpen] = useState(false);
   const [includePdfsInBackup, setIncludePdfsInBackup] = useState(true);
   const [batchState, setBatchState] = useState<BatchSummarizeState>(INITIAL_BATCH_STATE);
+  const [citedByState, setCitedByState] = useState<RefreshCitedByState>(INITIAL_CITED_BY_STATE);
+  const [importTopCiting, setImportTopCiting] = useState(false);
   const [crawlSeedId, setCrawlSeedId] = useState<string | null>(null);
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgress>(INITIAL_CRAWL_PROGRESS);
   const [viewerPaper, setViewerPaper] = useState<Paper | null>(null);
+  const [viewerMode, setViewerMode] = useState<'pdf' | 'text'>('pdf');
 
   const [summarizingId, setSummarizingId] = useState<string | null>(null);
   const [fetchingDoiId, setFetchingDoiId] = useState<string | null>(null);
   const [fetchingAbstractId, setFetchingAbstractId] = useState<string | null>(null);
   const [extractingRefsId, setExtractingRefsId] = useState<string | null>(null);
+  const [extractingTextId, setExtractingTextId] = useState<string | null>(null);
   const [pendingAuthorSearch, setPendingAuthorSearch] = useState<{ text: string; nonce: number } | null>(null);
   const [summarizeError, setSummarizeError] = useState<string | null>(null);
   const [zipProgress, setZipProgress] = useState<string | null>(null);
@@ -163,29 +204,72 @@ export default function App() {
 
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [cloudHydrated, setCloudHydrated] = useState(false);
-  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+  const [rememberedUserEmail, setRememberedUserEmail] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [driveHydrated, setDriveHydrated] = useState(false);
+  const [driveSyncing, setDriveSyncing] = useState(false);
+  const [driveNeedsReconnect, setDriveNeedsReconnect] = useState(false);
+  const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
   const [needsInitialUpload, setNeedsInitialUpload] = useState(false);
   const [uploadBannerDismissed, setUploadBannerDismissed] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-
-  const knownCloudIdsRef = useRef<{
-    folders: Set<string>;
-    papers: Set<string>;
-    edges: Set<string>;
-    hasPrefs: boolean;
+  const [driveAssetCounts, setDriveAssetCounts] = useState<{
+    pdfs: number;
+    texts: number;
+    metadata: number;
+    summary: number;
+    notes: number;
   }>({
-    folders: new Set(),
-    papers: new Set(),
-    edges: new Set(),
-    hasPrefs: false,
+    pdfs: 0,
+    texts: 0,
+    metadata: 0,
+    summary: 0,
+    notes: 0,
   });
-  const noteSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const prefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const skipNextPrefsSyncRef = useRef(false);
+  const [reorganizeState, setReorganizeState] = useState<ReorganizeProgressState>({
+    running: false,
+    processed: 0,
+    total: 0,
+    currentTitle: '',
+    renamedPdfs: 0,
+    syncedFiles: 0,
+  });
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    destructive?: boolean;
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
+
+  const drivePdfFilesRef = useRef<Record<string, DriveFileRef>>({});
+  const driveTextFilesRef = useRef<Record<string, DriveTextRef>>({});
+  const driveMetadataFilesRef = useRef<Record<string, DriveTextRef>>({});
+  const driveSummaryFilesRef = useRef<Record<string, DriveTextRef>>({});
+  const driveNotesFilesRef = useRef<Record<string, DriveTextRef>>({});
+  const companionSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const driveSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextDriveSaveRef = useRef(false);
+  const skipNextPrefsDriveSaveRef = useRef(false);
+  const hasDriveDataRef = useRef(false);
+
+  const latestStateRef = useRef({
+    papers,
+    folders,
+    edges,
+    settings,
+    pdfTexts,
+  });
+  useEffect(() => {
+    latestStateRef.current = { papers, folders, edges, settings, pdfTexts };
+  }, [papers, folders, edges, settings, pdfTexts]);
 
   const crawlAbortRef = useRef<AbortController | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
+  const citedByAbortRef = useRef<AbortController | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((message: string, kind: 'info' | 'error' = 'info') => {
@@ -195,11 +279,363 @@ export default function App() {
     }, 3600);
   }, []);
 
-  // Hydrate indexed PDF texts from IndexedDB once on mount
+  const refreshDriveAssetCounts = useCallback(() => {
+    setDriveAssetCounts({
+      pdfs: Object.keys(drivePdfFilesRef.current).length,
+      texts: Object.keys(driveTextFilesRef.current).length,
+      metadata: Object.keys(driveMetadataFilesRef.current).length,
+      summary: Object.keys(driveSummaryFilesRef.current).length,
+      notes: Object.keys(driveNotesFilesRef.current).length,
+    });
+  }, []);
+
+  const handleDriveAuthFailure = useCallback((err?: unknown) => {
+    if (err instanceof DriveAuthError) {
+      clearAccessToken();
+      setDriveAccessToken(null);
+      setDriveNeedsReconnect(true);
+      setDriveError('Google Drive session expired. Reconnect to resume syncing.');
+      setDriveStatusMsg(null);
+    }
+  }, []);
+
+  const flushDriveLibrarySave = useCallback(async () => {
+    const token = getAccessToken();
+    if (!token) return;
+    const {
+      papers: curPapers,
+      folders: curFolders,
+      edges: curEdges,
+      settings: curSettings,
+      pdfTexts: curTexts,
+    } = latestStateRef.current;
+    try {
+      setDriveSyncing(true);
+      const baseNames = buildUniquePaperBaseNames(curPapers);
+      const fileIndex = buildFileIndex(
+        curPapers,
+        baseNames,
+        curTexts,
+        drivePdfFilesRef.current,
+        driveTextFilesRef.current
+      );
+      const saved = await saveDriveLibrary(
+        token,
+        curPapers,
+        curFolders,
+        curEdges,
+        curSettings,
+        drivePdfFilesRef.current,
+        driveTextFilesRef.current,
+        new Date().toISOString(),
+        {
+          metadataFiles: driveMetadataFilesRef.current,
+          summaryFiles: driveSummaryFilesRef.current,
+          notesFiles: driveNotesFilesRef.current,
+          fileIndex,
+        }
+      );
+      hasDriveDataRef.current = curPapers.length > 0 || curFolders.length > 0;
+      setLastSyncedAt(saved.updatedAt);
+      setDriveError(null);
+      setDriveStatusMsg(null);
+      setDriveNeedsReconnect(false);
+    } catch (err) {
+      if (err instanceof DriveAuthError) {
+        handleDriveAuthFailure(err);
+      } else {
+        setDriveError(err instanceof Error ? err.message : 'Google Drive sync failed.');
+      }
+    } finally {
+      setDriveSyncing(false);
+    }
+  }, [handleDriveAuthFailure]);
+
+  const scheduleDriveSave = useCallback(() => {
+    if (!driveHydrated || needsInitialUpload || !getAccessToken()) return;
+    if (driveSaveTimerRef.current) clearTimeout(driveSaveTimerRef.current);
+    driveSaveTimerRef.current = setTimeout(() => {
+      driveSaveTimerRef.current = null;
+      void flushDriveLibrarySave();
+    }, 1500);
+  }, [driveHydrated, needsInitialUpload, flushDriveLibrarySave]);
+
+  const uploadPdfToDriveBg = useCallback(
+    async (localPdfId: string, paperId: string, blob: Blob, filename: string) => {
+      const token = getAccessToken();
+      if (!token || needsInitialUpload) return;
+      try {
+        const existing = drivePdfFilesRef.current[localPdfId];
+        const ref = await uploadPdfToDrive(token, localPdfId, paperId, blob, filename, existing?.driveFileId);
+        drivePdfFilesRef.current[localPdfId] = ref;
+        refreshDriveAssetCounts();
+        scheduleDriveSave();
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+        }
+      }
+    },
+    [needsInitialUpload, refreshDriveAssetCounts, scheduleDriveSave, handleDriveAuthFailure]
+  );
+
+  const uploadTextToDriveBg = useCallback(
+    async (paperId: string, text: string) => {
+      const token = getAccessToken();
+      if (!token || needsInitialUpload || !text.trim()) return;
+      try {
+        const { papers: curPapers } = latestStateRef.current;
+        const baseNames = buildUniquePaperBaseNames(curPapers);
+        const paper = curPapers.find((p) => p.id === paperId);
+        const baseName =
+          baseNames.get(paperId) || formatPaperAssetBaseName(paper?.title || paperId, paper?.year);
+        const filename = `${baseName}.txt`;
+        const existing = driveTextFilesRef.current[paperId];
+        const ref = await uploadTextToDrive(token, paperId, text, filename, existing?.driveFileId);
+        driveTextFilesRef.current[paperId] = ref;
+        refreshDriveAssetCounts();
+        scheduleDriveSave();
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+        }
+      }
+    },
+    [needsInitialUpload, refreshDriveAssetCounts, scheduleDriveSave, handleDriveAuthFailure]
+  );
+
+  const syncCompanionTextsForPaper = useCallback(
+    async (paper: Paper, opts: { metadata?: boolean; summary?: boolean; notes?: boolean }) => {
+      const token = getAccessToken();
+      if (!token || needsInitialUpload) return;
+      const { papers: curPapers, folders: curFolders, pdfTexts: curTexts } = latestStateRef.current;
+      const baseNames = buildUniquePaperBaseNames(curPapers);
+      const baseName = baseNames.get(paper.id) || formatPaperAssetBaseName(paper.title, paper.year);
+      const filename = `${baseName}.txt`;
+      const links = buildFileIndex([paper], new Map([[paper.id, baseName]]), curTexts)[paper.id];
+
+      try {
+        let changed = false;
+        if (opts.metadata) {
+          const metaTxt = formatPaperMetadataText(paper, curFolders, links);
+          const existing = driveMetadataFilesRef.current[paper.id];
+          driveMetadataFilesRef.current[paper.id] = await uploadCompanionTextToDrive(
+            token,
+            'metadata',
+            paper.id,
+            metaTxt,
+            filename,
+            existing?.driveFileId
+          );
+          changed = true;
+        }
+        if (opts.summary) {
+          const sumTxt = formatPaperSummaryText(paper);
+          if (sumTxt) {
+            const existing = driveSummaryFilesRef.current[paper.id];
+            driveSummaryFilesRef.current[paper.id] = await uploadCompanionTextToDrive(
+              token,
+              'summary',
+              paper.id,
+              sumTxt,
+              filename,
+              existing?.driveFileId
+            );
+            changed = true;
+          }
+        }
+        if (opts.notes) {
+          const notesTxt = formatPaperNotesText(paper);
+          if (notesTxt) {
+            const existing = driveNotesFilesRef.current[paper.id];
+            driveNotesFilesRef.current[paper.id] = await uploadCompanionTextToDrive(
+              token,
+              'notes',
+              paper.id,
+              notesTxt,
+              filename,
+              existing?.driveFileId
+            );
+            changed = true;
+          } else if (driveNotesFilesRef.current[paper.id]) {
+            const stale = driveNotesFilesRef.current[paper.id];
+            delete driveNotesFilesRef.current[paper.id];
+            void deleteDriveFile(token, stale.driveFileId).catch(() => {});
+            changed = true;
+          }
+        }
+        if (changed) {
+          refreshDriveAssetCounts();
+          scheduleDriveSave();
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+        }
+      }
+    },
+    [needsInitialUpload, refreshDriveAssetCounts, scheduleDriveSave, handleDriveAuthFailure]
+  );
+
+  const scheduleCompanionSync = useCallback(
+    (paper: Paper, opts: { metadata?: boolean; summary?: boolean; notes?: boolean }) => {
+      if (!getAccessToken() || needsInitialUpload) return;
+      const prev = companionSyncTimersRef.current.get(paper.id);
+      if (prev) clearTimeout(prev);
+      companionSyncTimersRef.current.set(
+        paper.id,
+        setTimeout(() => {
+          companionSyncTimersRef.current.delete(paper.id);
+          void syncCompanionTextsForPaper(paper, opts);
+        }, 1600)
+      );
+    },
+    [needsInitialUpload, syncCompanionTextsForPaper]
+  );
+
+  const hydrateDriveWorkspace = useCallback(
+    async (accessToken: string) => {
+      setDriveHydrated(false);
+      setDriveSyncing(true);
+      setDriveError(null);
+      setDriveStatusMsg('Checking My Drive / ScholarGraph…');
+      try {
+        const local = await loadWorkspaceState();
+        const localTexts = await getAllPdfTexts();
+        const loaded = await loadDriveWorkspace(accessToken);
+
+        if (loaded.hasDriveData && loaded.manifest) {
+          hasDriveDataRef.current = true;
+          drivePdfFilesRef.current = { ...loaded.manifest.pdfFiles };
+          driveTextFilesRef.current = { ...loaded.manifest.textFiles };
+          driveMetadataFilesRef.current = { ...loaded.manifest.metadataFiles };
+          driveSummaryFilesRef.current = { ...loaded.manifest.summaryFiles };
+          driveNotesFilesRef.current = { ...loaded.manifest.notesFiles };
+          refreshDriveAssetCounts();
+
+          const mergedPapers = mergePapersWithDriveAndLocal(
+            loaded.manifest.papers,
+            local.papers,
+            drivePdfFilesRef.current
+          );
+          const mergedFolders =
+            loaded.manifest.folders.length > 0 ? loaded.manifest.folders : [INBOX_FOLDER];
+
+          skipNextDriveSaveRef.current = true;
+          setFolders(mergedFolders);
+          setPapers(mergedPapers);
+          setEdges(loaded.manifest.edges);
+          setSelectedPaperId(mergedPapers[0]?.id || null);
+          setGraphFocusPaperId(mergedPapers[0]?.id || null);
+          setPdfTexts(localTexts);
+
+          if (loaded.manifest.preferences) {
+            skipNextPrefsDriveSaveRef.current = true;
+            setSettings((prev) => ({
+              ...prev,
+              ...loaded.manifest!.preferences,
+              demoMode: false,
+              apiKeys: prev.apiKeys,
+            }));
+          }
+
+          await saveWorkspaceState(mergedPapers, mergedFolders, loaded.manifest.edges);
+          setNeedsInitialUpload(false);
+          setLastSyncedAt(loaded.manifest.updatedAt || new Date().toISOString());
+          setDriveStatusMsg(null);
+
+          if (isRemoteNewer(local.updatedAt, loaded.manifest.updatedAt) && local.papers.length > mergedPapers.length) {
+            setDriveStatusMsg('Loaded Drive library. Click Sync Drive Now if you have newer local changes.');
+          }
+
+          // Background-fetch any plain texts stored on Drive that are not yet cached in IndexedDB
+          const missingTexts = Object.entries(driveTextFilesRef.current).filter(
+            ([paperId]) => !localTexts[paperId]
+          );
+          if (missingTexts.length > 0) {
+            void (async () => {
+              const fetched: Record<string, string> = {};
+              for (const [paperId, ref] of missingTexts.slice(0, 40)) {
+                const tok = getAccessToken();
+                if (!tok) break;
+                try {
+                  const content = await downloadTextFromDrive(tok, ref.driveFileId);
+                  if (content) {
+                    await savePdfText(paperId, content);
+                    fetched[paperId] = content;
+                  }
+                } catch (err) {
+                  if (err instanceof DriveAuthError) {
+                    handleDriveAuthFailure(err);
+                    break;
+                  }
+                }
+              }
+              if (Object.keys(fetched).length > 0) {
+                setPdfTexts((prev) => ({ ...prev, ...fetched }));
+              }
+            })();
+          }
+        } else if (local.papers.length > 0) {
+          hasDriveDataRef.current = false;
+          drivePdfFilesRef.current = {};
+          driveTextFilesRef.current = {};
+          driveMetadataFilesRef.current = {};
+          driveSummaryFilesRef.current = {};
+          driveNotesFilesRef.current = {};
+          refreshDriveAssetCounts();
+          skipNextDriveSaveRef.current = true;
+          setPapers(local.papers);
+          setFolders(local.folders.length ? local.folders : [INBOX_FOLDER]);
+          setEdges(local.edges);
+          setPdfTexts(localTexts);
+          setSelectedPaperId(local.papers[0]?.id || null);
+          setGraphFocusPaperId(local.papers[0]?.id || null);
+          setNeedsInitialUpload(true);
+          setUploadBannerDismissed(false);
+          setDriveStatusMsg('Local library found — ready to upload to Google Drive.');
+        } else {
+          hasDriveDataRef.current = false;
+          drivePdfFilesRef.current = {};
+          driveTextFilesRef.current = {};
+          driveMetadataFilesRef.current = {};
+          driveSummaryFilesRef.current = {};
+          driveNotesFilesRef.current = {};
+          refreshDriveAssetCounts();
+          setPapers([]);
+          setFolders([INBOX_FOLDER]);
+          setEdges([]);
+          setPdfTexts({});
+          setSelectedPaperId(null);
+          setGraphFocusPaperId(null);
+          setNeedsInitialUpload(false);
+          setDriveStatusMsg(null);
+        }
+
+        skipNextPrefsDriveSaveRef.current = true;
+        setDriveHydrated(true);
+        setDriveNeedsReconnect(false);
+      } catch (err: unknown) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+        } else {
+          setDriveHydrated(true);
+          const msg = err instanceof Error ? err.message : 'Could not reach Google Drive.';
+          setDriveError(`${msg} Working locally with IndexedDB.`);
+          setDriveStatusMsg(null);
+          showToast('Working offline from local IndexedDB cache.', 'error');
+        }
+      } finally {
+        setDriveSyncing(false);
+      }
+    },
+    [refreshDriveAssetCounts, handleDriveAuthFailure, showToast]
+  );
+
+  // Hydrate indexed PDF texts & local workspace from IndexedDB once on mount
   useEffect(() => {
     getAllPdfTexts().then((texts) => setPdfTexts(texts));
     loadWorkspaceState().then((state) => {
-      // Keep local workspace available for signed-in users with empty cloud libraries
       setPapers((prev) => (prev.length === 0 ? state.papers : prev));
       setFolders((prev) => (prev.length <= 1 && state.folders.length > 0 ? state.folders : prev));
       setEdges((prev) => (prev.length === 0 ? state.edges : prev));
@@ -207,13 +643,20 @@ export default function App() {
     });
   }, []);
 
-  // Persist workspace to IndexedDB only when signed in and hydrated
+  // Persist workspace to IndexedDB immediately on changes, and debounce-sync to Google Drive
   useEffect(() => {
     if (!hydrated || !authUser) return;
-    saveWorkspaceState(papers, folders, edges);
-  }, [papers, folders, edges, hydrated, authUser]);
+    void saveWorkspaceState(papers, folders, edges);
 
-  // Persist settings and sync .dark class on <html>
+    if (!driveHydrated || needsInitialUpload || !driveAccessToken) return;
+    if (skipNextDriveSaveRef.current) {
+      skipNextDriveSaveRef.current = false;
+      return;
+    }
+    scheduleDriveSave();
+  }, [papers, folders, edges, hydrated, authUser, driveHydrated, needsInitialUpload, driveAccessToken, scheduleDriveSave]);
+
+  // Persist settings locally, sync .dark class on <html>, and debounce-sync prefs to Drive
   useEffect(() => {
     saveSettings(settings);
     const root = document.documentElement;
@@ -223,120 +666,99 @@ export default function App() {
       root.classList.remove('dark');
     }
 
-    if (!authUser || !authReady || !cloudHydrated || needsInitialUpload) return;
-    if (skipNextPrefsSyncRef.current) {
-      skipNextPrefsSyncRef.current = false;
+    if (!authUser || !authReady || !driveHydrated || needsInitialUpload || !driveAccessToken) return;
+    if (skipNextPrefsDriveSaveRef.current) {
+      skipNextPrefsDriveSaveRef.current = false;
       return;
     }
-    if (prefsSyncTimerRef.current) clearTimeout(prefsSyncTimerRef.current);
-    prefsSyncTimerRef.current = setTimeout(() => {
-      void saveCloudPreferences(authUser.uid, settings, knownCloudIdsRef.current)
-        .then(() => setLastSyncedAt(new Date().toISOString()))
-        .catch(() => {
-          // structured error already logged in handleFirestoreError
-        });
-    }, 1000);
-    return () => {
-      if (prefsSyncTimerRef.current) clearTimeout(prefsSyncTimerRef.current);
-    };
-  }, [settings, authUser, authReady, cloudHydrated, needsInitialUpload]);
+    scheduleDriveSave();
+  }, [settings, authUser, authReady, driveHydrated, needsInitialUpload, driveAccessToken, scheduleDriveSave]);
 
-  // Listen to Firebase Auth state & hydrate user's cloud library once on sign-in
+  // Cleanup pending save timer on unmount
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setAuthUser(user);
-      setAuthReady(true);
-      if (!user) {
-        knownCloudIdsRef.current = {
-          folders: new Set(),
-          papers: new Set(),
-          edges: new Set(),
-          hasPrefs: false,
-        };
-        setPapers([]);
-        setFolders([INBOX_FOLDER]);
-        setEdges([]);
-        setSelectedPaperId(null);
-        setGraphFocusPaperId(null);
-        setCloudHydrated(false);
+    return () => {
+      if (driveSaveTimerRef.current) clearTimeout(driveSaveTimerRef.current);
+    };
+  }, []);
+
+  // Listen to Firebase Auth state (for identity + strictly in-memory Google Drive token)
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (user, accessToken) => {
+        setAuthUser(user);
+        setRememberedUserEmail(user.email || null);
+        setDriveAccessToken(accessToken);
+        setDriveNeedsReconnect(false);
+        setAuthReady(true);
+        void hydrateDriveWorkspace(accessToken);
+      },
+      (signedInWithoutToken) => {
+        setAuthReady(true);
+        setDriveAccessToken(null);
+        setRememberedUserEmail(signedInWithoutToken?.email || null);
+        setAuthUser(null);
+        setDriveHydrated(false);
         setNeedsInitialUpload(false);
         setUploadBannerDismissed(false);
-        setLastSyncedAt(null);
-        return;
-      }
-
-      setCloudHydrated(false);
-      setCloudSyncing(true);
-      void (async () => {
-        try {
-          await ensureUserProfile(user);
-          const snapshot = await loadCloudWorkspace(user.uid);
-          knownCloudIdsRef.current = {
-            folders: snapshot.knownFolderIds,
-            papers: snapshot.knownPaperIds,
-            edges: snapshot.knownEdgeIds,
-            hasPrefs: snapshot.hasPrefsDoc,
-          };
-          if (snapshot.hasCloudData) {
-            setFolders(snapshot.folders.length ? snapshot.folders : [INBOX_FOLDER]);
-            setPapers(snapshot.papers);
-            setEdges(snapshot.edges);
-            setSelectedPaperId(snapshot.papers[0]?.id || null);
-            setGraphFocusPaperId(snapshot.papers[0]?.id || null);
-            if (snapshot.preferences) {
-              skipNextPrefsSyncRef.current = true;
-              setSettings((prev) => ({
-                ...prev,
-                ...snapshot.preferences,
-                demoMode: false,
-                apiKeys: prev.apiKeys,
-              }));
-            }
-            setNeedsInitialUpload(false);
-            setLastSyncedAt(new Date().toISOString());
-          } else {
-            // Check local IndexedDB state in case the user has imported backups locally
-            const local = await loadWorkspaceState();
-            if (local.papers.length > 0) {
-              setPapers(local.papers);
-              setFolders(local.folders.length ? local.folders : [INBOX_FOLDER]);
-              setEdges(local.edges);
-              setSelectedPaperId(local.papers[0]?.id || null);
-              setGraphFocusPaperId(local.papers[0]?.id || null);
-              setNeedsInitialUpload(true);
-              setUploadBannerDismissed(false);
-            } else {
-              setPapers([]);
-              setFolders([INBOX_FOLDER]);
-              setEdges([]);
-              setSelectedPaperId(null);
-              setGraphFocusPaperId(null);
-              setNeedsInitialUpload(false);
-            }
-          }
-          setCloudHydrated(true);
-        } catch (err: unknown) {
-          setCloudHydrated(false);
-          showToast(
-            err instanceof Error ? 'Could not sync cloud workspace.' : 'Cloud sync error.',
-            'error'
-          );
-        } finally {
-          setCloudSyncing(false);
+        setDriveNeedsReconnect(Boolean(signedInWithoutToken));
+        if (!signedInWithoutToken) {
+          resetDriveSessionCache();
+          drivePdfFilesRef.current = {};
+          driveTextFilesRef.current = {};
+          driveMetadataFilesRef.current = {};
+          driveSummaryFilesRef.current = {};
+          driveNotesFilesRef.current = {};
+          refreshDriveAssetCounts();
+          setPapers([]);
+          setFolders([INBOX_FOLDER]);
+          setEdges([]);
+          setSelectedPaperId(null);
+          setGraphFocusPaperId(null);
+          setLastSyncedAt(null);
         }
-      })();
-    });
+      }
+    );
     return () => unsubscribe();
-  }, [showToast]);
+  }, [hydrateDriveWorkspace, refreshDriveAssetCounts]);
 
   const handleSignIn = async () => {
+    setIsSigningIn(true);
+    setAuthNotice(null);
     try {
-      await signInWithGoogle();
+      const { user, accessToken } = await signInWithGoogle();
+      setAuthUser(user);
+      setRememberedUserEmail(user.email || null);
+      setDriveAccessToken(accessToken);
+      setDriveNeedsReconnect(false);
+      await hydrateDriveWorkspace(accessToken);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Sign-in cancelled or failed.';
       if (!msg.includes('popup-closed-by-user')) {
+        setAuthNotice(msg);
         showToast(msg, 'error');
       }
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleReconnectDrive = async () => {
+    setIsSigningIn(true);
+    try {
+      const { user, accessToken } = await signInWithGoogle();
+      setAuthUser(user);
+      setDriveAccessToken(accessToken);
+      setDriveNeedsReconnect(false);
+      setDriveError(null);
+      showToast('Google Drive reconnected.');
+      await flushDriveLibrarySave();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Could not reconnect Google Drive.';
+      if (!msg.includes('popup-closed-by-user')) {
+        showToast(msg, 'error');
+      }
+    } finally {
+      setIsSigningIn(false);
     }
   };
 
@@ -344,66 +766,376 @@ export default function App() {
     try {
       batchAbortRef.current?.abort();
       crawlAbortRef.current?.abort();
+      citedByAbortRef.current?.abort();
+      if (driveSaveTimerRef.current) clearTimeout(driveSaveTimerRef.current);
+      resetDriveSessionCache();
       await signOutUser();
+      setDriveAccessToken(null);
+      setAuthUser(null);
+      setDriveHydrated(false);
+      setDriveNeedsReconnect(false);
+      setRememberedUserEmail(null);
       showToast('Signed out.');
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Sign-out failed.', 'error');
     }
   };
 
-  const handleCloudSyncNow = async () => {
-    if (!authUser) return;
-    setCloudSyncing(true);
-    try {
-      await uploadWorkspaceToCloud(
-        authUser.uid,
-        papers,
-        folders,
-        edges,
-        settings,
-        knownCloudIdsRef.current
+  const runFullDriveSync = useCallback(
+    async (
+      targetPapers: Paper[],
+      targetFolders: TopicFolder[],
+      targetEdges: GraphEdge[],
+      targetSettings: AppSettings,
+      targetTexts: Record<string, string>,
+      options?: { reorganizeAll?: boolean }
+    ) => {
+      const token = getAccessToken();
+      const reorganizeAll = Boolean(options?.reorganizeAll);
+      if (!token && !reorganizeAll) {
+        setDriveNeedsReconnect(true);
+        showToast('Please reconnect Google Drive to sync.', 'error');
+        return;
+      }
+
+      setDriveSyncing(true);
+      setDriveError(null);
+      setDriveStatusMsg(
+        reorganizeAll
+          ? 'Reorganizing existing library into 60-char linked files…'
+          : 'Syncing library, PDFs, and companion text files to Google Drive…'
       );
-      setNeedsInitialUpload(false);
-      setLastSyncedAt(new Date().toISOString());
-      showToast('Library synced to your cloud account.');
-    } catch {
-      showToast('Cloud sync failed. Check console for details.', 'error');
-    } finally {
-      setCloudSyncing(false);
-    }
+
+      const baseNames = buildUniquePaperBaseNames(targetPapers);
+      const localPdfs = await getAllPdfBlobs();
+      const localPdfById = new Map(localPdfs.map((p) => [p.id, p]));
+      const updatedPapers = [...targetPapers];
+      let renamedPdfs = 0;
+      let syncedFiles = 0;
+
+      if (reorganizeAll) {
+        setReorganizeState({
+          running: true,
+          processed: 0,
+          total: targetPapers.length,
+          currentTitle: targetPapers[0]?.title || '',
+          renamedPdfs: 0,
+          syncedFiles: 0,
+        });
+      }
+
+      try {
+        // Rename local PDF blobs + organize/sync all 5 Drive folders per paper
+        for (let i = 0; i < updatedPapers.length; i++) {
+          const paper = updatedPapers[i];
+          const baseName = baseNames.get(paper.id) || formatPaperAssetBaseName(paper.title, paper.year);
+          const expectedPdfName = `${baseName}.pdf`;
+          const expectedTxtName = `${baseName}.txt`;
+
+          if (reorganizeAll) {
+            setReorganizeState((prev) => ({
+              ...prev,
+              processed: i,
+              currentTitle: paper.title,
+              renamedPdfs,
+              syncedFiles,
+            }));
+          }
+
+          // 1. PDF rename (IndexedDB + Google Drive) or upload if missing on Drive
+          if (paper.localPdfId) {
+            const localBlobEntry = localPdfById.get(paper.localPdfId);
+            if (localBlobEntry && localBlobEntry.name !== expectedPdfName) {
+              await savePdfBlob(localBlobEntry.id, localBlobEntry.blob, expectedPdfName);
+              renamedPdfs++;
+            }
+            if (paper.localPdfName !== expectedPdfName) {
+              updatedPapers[i] = { ...paper, localPdfName: expectedPdfName };
+            }
+
+            if (token) {
+              const existingPdfRef = drivePdfFilesRef.current[paper.localPdfId];
+              if (existingPdfRef) {
+                if (existingPdfRef.name !== expectedPdfName || !existingPdfRef.path) {
+                  const ok = await renameDriveFile(token, existingPdfRef.driveFileId, expectedPdfName);
+                  if (ok) {
+                    drivePdfFilesRef.current[paper.localPdfId] = {
+                      ...existingPdfRef,
+                      name: expectedPdfName,
+                      path: `pdfs/${expectedPdfName}`,
+                      updatedAt: new Date().toISOString(),
+                    };
+                    syncedFiles++;
+                  } else if (localBlobEntry) {
+                    drivePdfFilesRef.current[paper.localPdfId] = await uploadPdfToDrive(
+                      token,
+                      paper.localPdfId,
+                      paper.id,
+                      localBlobEntry.blob,
+                      expectedPdfName
+                    );
+                    syncedFiles++;
+                  }
+                }
+              } else if (localBlobEntry) {
+                setDriveStatusMsg(`Uploading PDF: ${expectedPdfName}`);
+                drivePdfFilesRef.current[paper.localPdfId] = await uploadPdfToDrive(
+                  token,
+                  paper.localPdfId,
+                  paper.id,
+                  localBlobEntry.blob,
+                  expectedPdfName
+                );
+                syncedFiles++;
+              }
+            }
+          }
+
+          const currentPaper = updatedPapers[i];
+          const links = buildFileIndex([currentPaper], new Map([[currentPaper.id, baseName]]), targetTexts)[
+            currentPaper.id
+          ];
+
+          if (token) {
+            // 2. texts/<baseName>.txt
+            const articleText = targetTexts[currentPaper.id];
+            const existingTextRef = driveTextFilesRef.current[currentPaper.id];
+            if (articleText && articleText.trim().length > 0) {
+              if (existingTextRef && !reorganizeAll) {
+                if (existingTextRef.name !== expectedTxtName || !existingTextRef.path) {
+                  const ok = await renameDriveFile(token, existingTextRef.driveFileId, expectedTxtName);
+                  if (ok) {
+                    driveTextFilesRef.current[currentPaper.id] = {
+                      ...existingTextRef,
+                      name: expectedTxtName,
+                      path: `texts/${expectedTxtName}`,
+                      updatedAt: new Date().toISOString(),
+                    };
+                    syncedFiles++;
+                  }
+                }
+              } else if (existingTextRef && existingTextRef.name !== expectedTxtName) {
+                const ok = await renameDriveFile(token, existingTextRef.driveFileId, expectedTxtName);
+                if (ok) {
+                  driveTextFilesRef.current[currentPaper.id] = {
+                    ...existingTextRef,
+                    name: expectedTxtName,
+                    path: `texts/${expectedTxtName}`,
+                    updatedAt: new Date().toISOString(),
+                  };
+                  syncedFiles++;
+                } else {
+                  driveTextFilesRef.current[currentPaper.id] = await uploadTextToDrive(
+                    token,
+                    currentPaper.id,
+                    articleText,
+                    expectedTxtName
+                  );
+                  syncedFiles++;
+                }
+              } else if (!existingTextRef) {
+                driveTextFilesRef.current[currentPaper.id] = await uploadTextToDrive(
+                  token,
+                  currentPaper.id,
+                  articleText,
+                  expectedTxtName
+                );
+                syncedFiles++;
+              }
+            }
+
+            // 3. metadata/<baseName>.txt
+            const existingMetaRef = driveMetadataFilesRef.current[currentPaper.id];
+            if (!existingMetaRef || reorganizeAll || existingMetaRef.name !== expectedTxtName) {
+              const metaTxt = formatPaperMetadataText(currentPaper, targetFolders, links);
+              driveMetadataFilesRef.current[currentPaper.id] = await uploadCompanionTextToDrive(
+                token,
+                'metadata',
+                currentPaper.id,
+                metaTxt,
+                expectedTxtName,
+                existingMetaRef?.driveFileId
+              );
+              syncedFiles++;
+            }
+
+            // 4. summary/<baseName>.txt
+            const summaryTxt = formatPaperSummaryText(currentPaper);
+            const existingSummaryRef = driveSummaryFilesRef.current[currentPaper.id];
+            if (summaryTxt && (!existingSummaryRef || reorganizeAll || existingSummaryRef.name !== expectedTxtName)) {
+              driveSummaryFilesRef.current[currentPaper.id] = await uploadCompanionTextToDrive(
+                token,
+                'summary',
+                currentPaper.id,
+                summaryTxt,
+                expectedTxtName,
+                existingSummaryRef?.driveFileId
+              );
+              syncedFiles++;
+            }
+
+            // 5. notes/<baseName>.txt
+            const notesTxt = formatPaperNotesText(currentPaper);
+            const existingNotesRef = driveNotesFilesRef.current[currentPaper.id];
+            if (notesTxt && (!existingNotesRef || reorganizeAll || existingNotesRef.name !== expectedTxtName)) {
+              driveNotesFilesRef.current[currentPaper.id] = await uploadCompanionTextToDrive(
+                token,
+                'notes',
+                currentPaper.id,
+                notesTxt,
+                expectedTxtName,
+                existingNotesRef?.driveFileId
+              );
+              syncedFiles++;
+            }
+          }
+
+          if (reorganizeAll) {
+            setReorganizeState({
+              running: true,
+              processed: i + 1,
+              total: updatedPapers.length,
+              currentTitle: currentPaper.title,
+              renamedPdfs,
+              syncedFiles,
+            });
+          }
+        }
+
+        // Persist updated localPdfName values to React state & IndexedDB
+        if (renamedPdfs > 0 || updatedPapers.some((p, idx) => p.localPdfName !== targetPapers[idx].localPdfName)) {
+          skipNextDriveSaveRef.current = true;
+          setPapers(updatedPapers);
+          await saveWorkspaceState(updatedPapers, targetFolders, targetEdges);
+        }
+
+        refreshDriveAssetCounts();
+
+        if (token) {
+          setDriveStatusMsg('Saving linked library.json to Google Drive…');
+          const fileIndex = buildFileIndex(
+            updatedPapers,
+            baseNames,
+            targetTexts,
+            drivePdfFilesRef.current,
+            driveTextFilesRef.current
+          );
+          const saved = await saveDriveLibrary(
+            token,
+            updatedPapers,
+            targetFolders,
+            targetEdges,
+            targetSettings,
+            drivePdfFilesRef.current,
+            driveTextFilesRef.current,
+            new Date().toISOString(),
+            {
+              metadataFiles: driveMetadataFilesRef.current,
+              summaryFiles: driveSummaryFilesRef.current,
+              notesFiles: driveNotesFilesRef.current,
+              fileIndex,
+            }
+          );
+          hasDriveDataRef.current = updatedPapers.length > 0 || targetFolders.length > 0;
+          setNeedsInitialUpload(false);
+          setLastSyncedAt(saved.updatedAt);
+          setDriveStatusMsg(null);
+          showToast(
+            reorganizeAll
+              ? `Library reorganized: ${renamedPdfs} PDFs renamed, ${syncedFiles} linked files updated on Google Drive.`
+              : `Synced to Google Drive (${updatedPapers.length} papers, ${syncedFiles} files updated).`
+          );
+        } else {
+          setDriveStatusMsg(null);
+          showToast(`Local PDFs standardized: ${renamedPdfs} renamed. Reconnect Drive to sync folders.`);
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+          showToast('Google Drive session expired — please reconnect.', 'error');
+        } else {
+          const msg = err instanceof Error ? err.message : 'Google Drive sync failed.';
+          setDriveError(msg);
+          setDriveStatusMsg(null);
+          showToast('Google Drive sync failed.', 'error');
+        }
+      } finally {
+        setDriveSyncing(false);
+        if (reorganizeAll) {
+          setReorganizeState((prev) => ({
+            ...prev,
+            running: false,
+            processed: prev.total,
+            renamedPdfs,
+            syncedFiles,
+          }));
+        }
+      }
+    },
+    [refreshDriveAssetCounts, handleDriveAuthFailure, showToast]
+  );
+
+  const handleDriveSyncNow = async () => {
+    if (!authUser) return;
+    await runFullDriveSync(papers, folders, edges, settings, pdfTexts);
   };
 
-  const syncPaperIfSignedIn = useCallback(
-    (paper: Paper) => {
-      if (!authUser || !cloudHydrated || needsInitialUpload) return;
-      void upsertCloudPaper(authUser.uid, paper, knownCloudIdsRef.current.papers)
-        .then(() => setLastSyncedAt(new Date().toISOString()))
-        .catch(() => {});
+  const handleReorganizeLibrary = () => {
+    if (!papers.length) return;
+    setConfirmDialog({
+      title: 'Reorganize existing library?',
+      message: `This will rename all local and Google Drive PDF/TXT files to standardized 60-character names (title start + year), generate/update metadata/, summary/, and notes/ files for all ${papers.length} papers, and relink everything inside ScholarGraph/library.json.`,
+      confirmLabel: 'Reorganize Library',
+      onConfirm: () => {
+        void runFullDriveSync(papers, folders, edges, settings, pdfTexts, { reorganizeAll: true });
+      },
+    });
+  };
+
+  const handleFetchDrivePdf = useCallback(
+    async (paper: Paper): Promise<Blob | null> => {
+      if (!paper.localPdfId) return null;
+      const driveRef = drivePdfFilesRef.current[paper.localPdfId];
+      const token = getAccessToken();
+      if (!driveRef || !token) return null;
+      try {
+        const blob = await downloadPdfFromDrive(token, driveRef.driveFileId);
+        if (!blob) return null;
+        await savePdfBlob(paper.localPdfId, blob, paper.localPdfName || driveRef.name);
+        return blob;
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err);
+          showToast('Reconnect Google Drive to download this PDF.', 'error');
+        }
+        return null;
+      }
     },
-    [authUser, cloudHydrated, needsInitialUpload]
+    [handleDriveAuthFailure, showToast]
+  );
+
+  const syncPaperIfSignedIn = useCallback(
+    (_paper: Paper) => {
+      scheduleDriveSave();
+    },
+    [scheduleDriveSave]
   );
 
   const syncFolderIfSignedIn = useCallback(
-    (folder: TopicFolder) => {
-      if (!authUser || !cloudHydrated || needsInitialUpload) return;
-      void upsertCloudFolder(authUser.uid, folder, knownCloudIdsRef.current.folders)
-        .then(() => setLastSyncedAt(new Date().toISOString()))
-        .catch(() => {});
+    (_folder: TopicFolder) => {
+      scheduleDriveSave();
     },
-    [authUser, cloudHydrated, needsInitialUpload]
+    [scheduleDriveSave]
   );
 
   const syncEdgeIfSignedIn = useCallback(
-    (edge: GraphEdge) => {
-      if (!authUser || !cloudHydrated || needsInitialUpload) return;
-      void upsertCloudEdge(authUser.uid, edge, knownCloudIdsRef.current.edges)
-        .then(() => setLastSyncedAt(new Date().toISOString()))
-        .catch(() => {});
+    (_edge: GraphEdge) => {
+      scheduleDriveSave();
     },
-    [authUser, cloudHydrated, needsInitialUpload]
+    [scheduleDriveSave]
   );
 
-  // Automatically download & attach available OA PDF, and index searchable plain text in IndexedDB
+  // Automatically download & attach available OA PDF, and index searchable plain text in IndexedDB + Drive
   const indexPdfTextInBackground = useCallback(
     async (paperId: string, source: { file?: File; localPdfId?: string; fileName?: string }) => {
       try {
@@ -411,6 +1143,7 @@ export default function App() {
         if (result.plainText && result.plainText.trim().length > 0) {
           await savePdfText(paperId, result.plainText);
           setPdfTexts((prev) => ({ ...prev, [paperId]: result.plainText }));
+          void uploadTextToDriveBg(paperId, result.plainText);
           return true;
         }
       } catch {
@@ -418,7 +1151,7 @@ export default function App() {
       }
       return false;
     },
-    []
+    [uploadTextToDriveBg]
   );
 
   const autoAttachAndIndexPdf = useCallback(
@@ -428,8 +1161,9 @@ export default function App() {
         const downloaded = await downloadOaPdfBlob(paper.pdfUrl);
         if (!downloaded) return;
         const pdfId = `pdf-${paper.id}-${Date.now()}`;
-        const safeName = `${paper.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || paper.id}.pdf`;
+        const safeName = formatPdfFilename(paper.title, paper.year);
         await savePdfBlob(pdfId, downloaded.blob, safeName);
+        void uploadPdfToDriveBg(pdfId, paper.id, downloaded.blob, safeName);
         let updated: Paper | undefined;
         setPapers((prev) =>
           prev.map((p) => {
@@ -458,7 +1192,7 @@ export default function App() {
         // Publisher blocked or offline — leave gray PDF link intact
       }
     },
-    [indexPdfTextInBackground, showToast, syncPaperIfSignedIn]
+    [indexPdfTextInBackground, showToast, syncPaperIfSignedIn, uploadPdfToDriveBg]
   );
 
   // Automatically categorize a paper (tries Gemini if enabled, else OpenAlex/keyword fallback)
@@ -597,12 +1331,7 @@ export default function App() {
       })
     );
     if (authUser && !needsInitialUpload) {
-      for (const fid of removedFolderIds) {
-        void deleteCloudFolder(authUser.uid, fid, knownCloudIdsRef.current.folders).catch(() => {});
-      }
-      for (const mp of movedPapers) {
-        syncPaperIfSignedIn(mp);
-      }
+      scheduleDriveSave();
     }
     if (selectedFolderId === id) setSelectedFolderId('all');
     showToast('Folder deleted; papers moved to Unfiled / Inbox.');
@@ -626,26 +1355,62 @@ export default function App() {
 
   const handleDeletePaper = (paperId: string) => {
     const target = papers.find((p) => p.id === paperId);
-    const removedEdges = edges.filter((e) => e.source === paperId || e.target === paperId);
-    if (target?.localPdfId) deletePdfBlob(target.localPdfId);
-    void deletePdfText(paperId);
-    setPdfTexts((prev) => {
-      if (!(paperId in prev)) return prev;
-      const next = { ...prev };
-      delete next[paperId];
-      return next;
-    });
-    setPapers((prev) => prev.filter((p) => p.id !== paperId));
-    setEdges((prev) => prev.filter((e) => e.source !== paperId && e.target !== paperId));
-    if (authUser && !needsInitialUpload) {
-      void deleteCloudPaper(authUser.uid, paperId, knownCloudIdsRef.current.papers).catch(() => {});
-      for (const re of removedEdges) {
-        void deleteCloudEdge(authUser.uid, re.id, knownCloudIdsRef.current.edges).catch(() => {});
+    const pdfDriveRef = target?.localPdfId ? drivePdfFilesRef.current[target.localPdfId] : undefined;
+    const textDriveRef = driveTextFilesRef.current[paperId];
+    const metaDriveRef = driveMetadataFilesRef.current[paperId];
+    const summaryDriveRef = driveSummaryFilesRef.current[paperId];
+    const notesDriveRef = driveNotesFilesRef.current[paperId];
+    const driveRefs = [pdfDriveRef, textDriveRef, metaDriveRef, summaryDriveRef, notesDriveRef].filter(
+      (r): r is DriveFileRef | DriveTextRef => Boolean(r)
+    );
+
+    const performDelete = () => {
+      if (target?.localPdfId) {
+        deletePdfBlob(target.localPdfId);
+        delete drivePdfFilesRef.current[target.localPdfId];
       }
+      void deletePdfText(paperId);
+      delete driveTextFilesRef.current[paperId];
+      delete driveMetadataFilesRef.current[paperId];
+      delete driveSummaryFilesRef.current[paperId];
+      delete driveNotesFilesRef.current[paperId];
+      refreshDriveAssetCounts();
+
+      const token = getAccessToken();
+      if (token) {
+        for (const ref of driveRefs) {
+          void deleteDriveFile(token, ref.driveFileId).catch((err) => handleDriveAuthFailure(err));
+        }
+      }
+
+      setPdfTexts((prev) => {
+        if (!(paperId in prev)) return prev;
+        const next = { ...prev };
+        delete next[paperId];
+        return next;
+      });
+      setPapers((prev) => prev.filter((p) => p.id !== paperId));
+      setEdges((prev) => prev.filter((e) => e.source !== paperId && e.target !== paperId));
+      if (authUser && !needsInitialUpload) {
+        scheduleDriveSave();
+      }
+      if (selectedPaperId === paperId) setSelectedPaperId(null);
+      if (graphFocusPaperId === paperId) setGraphFocusPaperId(null);
+      showToast('Removed publication from library.');
+    };
+
+    if (driveRefs.length > 0) {
+      setConfirmDialog({
+        title: 'Delete paper & Google Drive files?',
+        message: `Remove "${target?.title || 'this publication'}" from your library and permanently delete ${driveRefs.length} linked file${driveRefs.length === 1 ? '' : 's'} (PDF/text/metadata/summary/notes) from your Google Drive?`,
+        confirmLabel: 'Delete Paper',
+        destructive: true,
+        onConfirm: performDelete,
+      });
+      return;
     }
-    if (selectedPaperId === paperId) setSelectedPaperId(null);
-    if (graphFocusPaperId === paperId) setGraphFocusPaperId(null);
-    showToast('Removed publication from library.');
+
+    performDelete();
   };
 
   const handleUpdateTags = (paperId: string, tags: string[]) => {
@@ -674,22 +1439,21 @@ export default function App() {
       })
     );
     if (updated && authUser && !needsInitialUpload) {
-      const prevTimer = noteSyncTimersRef.current.get(paperId);
-      if (prevTimer) clearTimeout(prevTimer);
-      const snapshotPaper = updated;
-      noteSyncTimersRef.current.set(
-        paperId,
-        setTimeout(() => {
-          noteSyncTimersRef.current.delete(paperId);
-          syncPaperIfSignedIn(snapshotPaper);
-        }, 1500)
-      );
+      scheduleDriveSave();
+      scheduleCompanionSync(updated, { notes: true });
     }
   };
 
   const handleAttachPdf = async (paperId: string, file: File) => {
+    if (!(await isValidPdfBlob(file))) {
+      showToast('The selected file is empty, corrupted, or not a valid PDF document.', 'error');
+      return;
+    }
+    const targetPaper = papers.find((p) => p.id === paperId);
+    const pdfName = formatPdfFilename(targetPaper?.title || file.name, targetPaper?.year);
     const pdfId = `pdf-${paperId}-${Date.now()}`;
-    await savePdfBlob(pdfId, file, file.name);
+    await savePdfBlob(pdfId, file, pdfName);
+    void uploadPdfToDriveBg(pdfId, paperId, file, pdfName);
     let updated: Paper | undefined;
     setPapers((prev) =>
       prev.map((p) => {
@@ -697,7 +1461,7 @@ export default function App() {
           updated = {
             ...p,
             localPdfId: pdfId,
-            localPdfName: file.name,
+            localPdfName: pdfName,
             localPdfSize: file.size,
             isOpenAccess: true,
             updatedAt: new Date().toISOString(),
@@ -708,16 +1472,61 @@ export default function App() {
       })
     );
     if (updated) syncPaperIfSignedIn(updated);
-    showToast(`Attached "${file.name}" — indexing searchable text…`);
-    void indexPdfTextInBackground(paperId, { file, fileName: file.name }).then((ok) => {
-      if (ok) showToast(`Extracted searchable plain text from "${file.name}".`);
+    showToast(`Attached "${pdfName}" — indexing searchable text…`);
+    void indexPdfTextInBackground(paperId, { file, fileName: pdfName }).then((ok) => {
+      if (ok) showToast(`Extracted searchable plain text from "${pdfName}".`);
     });
   };
 
   const handleDownloadPdf = async (paper: Paper) => {
     try {
-      await downloadSinglePdf(paper);
-      showToast('PDF download started.');
+      const result = await downloadSinglePdf(paper);
+      if (result.fromWeb && !paper.localPdfId) {
+        const pdfId = `pdf-${paper.id}-${Date.now()}`;
+        await savePdfBlob(pdfId, result.blob, result.filename);
+        void uploadPdfToDriveBg(pdfId, paper.id, result.blob, result.filename);
+        let updated: Paper | undefined;
+        setPapers((prev) =>
+          prev.map((p) => {
+            if (p.id === paper.id) {
+              updated = {
+                ...p,
+                localPdfId: pdfId,
+                localPdfName: result.filename,
+                localPdfSize: result.blob.size,
+                isOpenAccess: true,
+                updatedAt: new Date().toISOString(),
+              };
+              return updated;
+            }
+            return p;
+          })
+        );
+        if (updated) {
+          syncPaperIfSignedIn(updated);
+          setViewerPaper((curr) => (curr && curr.id === paper.id ? updated! : curr));
+        }
+        showToast(`PDF downloaded & saved to library ("${result.filename}").`);
+        const file = new File([result.blob], result.filename, { type: 'application/pdf' });
+        void indexPdfTextInBackground(paper.id, { file, fileName: result.filename }).then((ok) => {
+          if (ok) showToast(`Indexed searchable text from "${result.filename}".`);
+        });
+      } else if (paper.localPdfId && !(await getPdfBlob(paper.localPdfId))) {
+        const driveBlob = await handleFetchDrivePdf(paper);
+        if (driveBlob) {
+          const url = URL.createObjectURL(driveBlob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = formatPdfFilename(paper.title, paper.year);
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 2000);
+          showToast('PDF downloaded from Google Drive.');
+          return;
+        }
+        showToast('PDF download started.');
+      } else {
+        showToast('PDF download started.');
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'PDF download failed.';
       showToast(msg, 'error');
@@ -737,6 +1546,7 @@ export default function App() {
         prev.map((p) => (p.id === paper.id ? updatedPaper : p))
       );
       syncPaperIfSignedIn(updatedPaper);
+      scheduleCompanionSync(updatedPaper, { summary: true });
       showToast('Structured AI literature brief generated.');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Summarization failed.';
@@ -784,6 +1594,7 @@ export default function App() {
         const updatedPaper: Paper = { ...target, summary, updatedAt: new Date().toISOString() };
         setPapers((prev) => prev.map((p) => (p.id === target.id ? updatedPaper : p)));
         syncPaperIfSignedIn(updatedPaper);
+        void syncCompanionTextsForPaper(updatedPaper, { summary: true });
         succeeded++;
         setBatchState((prev) => ({
           ...prev,
@@ -835,20 +1646,232 @@ export default function App() {
     batchAbortRef.current?.abort();
   };
 
+  const handleStartRefreshCitedBy = async () => {
+    if (citedByState.running) return;
+    const abortController = new AbortController();
+    citedByAbortRef.current = abortController;
+
+    const currentPapers = [...papers];
+    const existingEdgeKeys = new Set(
+      edges.filter((e) => e.type === 'citation').map((e) => `${e.source}->${e.target}`)
+    );
+    const byOpenAlex = new Map<string, Paper>();
+    const byDoi = new Map<string, Paper>();
+    const byTitle = new Map<string, Paper>();
+
+    const registerPaper = (p: Paper) => {
+      if (p.openAlexId) byOpenAlex.set(p.openAlexId.replace('https://openalex.org/', ''), p);
+      const nd = normalizeDoi(p.doi);
+      if (nd) byDoi.set(nd, p);
+      const tKey = p.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (tKey) byTitle.set(tKey, p);
+    };
+    currentPapers.forEach(registerPaper);
+
+    const newEdges: GraphEdge[] = [];
+    const newPapers: Paper[] = [];
+
+    const addCitationEdge = (sourceId: string, targetId: string): boolean => {
+      if (!sourceId || !targetId || sourceId === targetId) return false;
+      const key = `${sourceId}->${targetId}`;
+      if (existingEdgeKeys.has(key)) return false;
+      existingEdgeKeys.add(key);
+      const edge: GraphEdge = {
+        id: `cit-${sourceId}-${targetId}`,
+        source: sourceId,
+        target: targetId,
+        type: 'citation',
+        weight: 1,
+      };
+      newEdges.push(edge);
+      syncEdgeIfSignedIn(edge);
+      return true;
+    };
+
+    // Step 1: Rebuild internal Cites / Cited by edges across the current library
+    for (const p of currentPapers) {
+      for (const rawRefId of p.referencedWorks || []) {
+        const cleanRef = rawRefId.replace('https://openalex.org/', '');
+        const match = byOpenAlex.get(cleanRef);
+        if (match) addCitationEdge(p.id, match.id);
+      }
+      for (const ext of p.summary?.extractedCitations || []) {
+        const nd = normalizeDoi(ext.doi);
+        const tKey = ext.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const match = (nd ? byDoi.get(nd) : undefined) || (tKey ? byTitle.get(tKey) : undefined);
+        if (match) addCitationEdge(p.id, match.id);
+      }
+    }
+
+    const targets = currentPapers.filter((p) => Boolean(p.openAlexId || normalizeDoi(p.doi)));
+    setCitedByState({
+      running: true,
+      processed: 0,
+      total: targets.length,
+      currentTitle: targets[0]?.title || 'Rebuilding library links…',
+      updatedPapers: 0,
+      newLinks: newEdges.length,
+      importedPapers: 0,
+      failed: 0,
+      error: null,
+    });
+
+    let updatedPapersCount = 0;
+    let failedCount = 0;
+    let stopError: string | null = null;
+    const updatedPaperMap = new Map<string, Paper>();
+
+    // Step 2: Query OpenAlex for fresh citation counts and citing works
+    for (let i = 0; i < targets.length; i++) {
+      if (abortController.signal.aborted) break;
+      const target = targets[i];
+      setCitedByState((prev) => ({
+        ...prev,
+        processed: i,
+        currentTitle: target.title,
+      }));
+
+      try {
+        const result = await refreshCitedByForPaper(
+          target,
+          importTopCiting ? 25 : 30,
+          abortController.signal
+        );
+        if (result) {
+          const nextCitationCount = Math.max(target.citationCount, result.citationCount);
+          const mergedRefs =
+            result.referencedWorks.length >= (target.referencedWorks?.length || 0)
+              ? result.referencedWorks
+              : target.referencedWorks;
+          const updatedTarget: Paper = {
+            ...target,
+            openAlexId: target.openAlexId || result.openAlexId,
+            citationCount: nextCitationCount,
+            referencedWorks: mergedRefs,
+            updatedAt: new Date().toISOString(),
+          };
+          updatedPaperMap.set(target.id, updatedTarget);
+          registerPaper(updatedTarget);
+          syncPaperIfSignedIn(updatedTarget);
+          updatedPapersCount++;
+
+          // Check outgoing referencedWorks against library
+          for (const rawRefId of mergedRefs || []) {
+            const match = byOpenAlex.get(rawRefId.replace('https://openalex.org/', ''));
+            if (match) addCitationEdge(target.id, match.id);
+          }
+
+          // Match & optionally import citing works (Cited by)
+          let importedForThis = 0;
+          for (const citing of result.citingWorks) {
+            const cleanOa = citing.openAlexId?.replace('https://openalex.org/', '');
+            const nd = normalizeDoi(citing.doi);
+            const tKey = citing.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const existing =
+              (cleanOa ? byOpenAlex.get(cleanOa) : undefined) ||
+              (nd ? byDoi.get(nd) : undefined) ||
+              (tKey ? byTitle.get(tKey) : undefined);
+            if (existing) {
+              addCitationEdge(existing.id, target.id);
+            } else if (importTopCiting && importedForThis < 5) {
+              const newPaper: Paper = {
+                ...citing,
+                folderId: target.folderId || folders[0]?.id || 'folder-inbox',
+                addedAt: new Date().toISOString(),
+                crawlDepth: (target.crawlDepth || 0) + 1,
+                isNew: true,
+              };
+              newPapers.push(newPaper);
+              registerPaper(newPaper);
+              syncPaperIfSignedIn(newPaper);
+              addCitationEdge(newPaper.id, target.id);
+              importedForThis++;
+            }
+          }
+        }
+      } catch (err: unknown) {
+        if (abortController.signal.aborted) break;
+        failedCount++;
+        const msg = err instanceof Error ? err.message : 'OpenAlex request failed.';
+        if (msg.includes('429')) {
+          stopError = 'OpenAlex rate limit reached (429). Wait a moment and retry.';
+          break;
+        }
+      }
+
+      setCitedByState((prev) => ({
+        ...prev,
+        processed: i + 1,
+        updatedPapers: updatedPapersCount,
+        newLinks: newEdges.length,
+        importedPapers: newPapers.length,
+        failed: failedCount,
+        error: stopError,
+      }));
+
+      if (i < targets.length - 1 && !abortController.signal.aborted) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    if (updatedPaperMap.size > 0 || newPapers.length > 0) {
+      setPapers((prev) =>
+        dedupeById([
+          ...prev.map((p) => updatedPaperMap.get(p.id) || p),
+          ...newPapers,
+        ])
+      );
+    }
+    if (newEdges.length > 0) {
+      setEdges((prev) => dedupeById([...prev, ...newEdges]));
+    }
+
+    citedByAbortRef.current = null;
+    setCitedByState((prev) => ({
+      ...prev,
+      running: false,
+      currentTitle: '',
+      updatedPapers: updatedPapersCount,
+      newLinks: newEdges.length,
+      importedPapers: newPapers.length,
+      failed: failedCount,
+      error: stopError,
+    }));
+
+    if (stopError) {
+      showToast(stopError, 'error');
+    } else if (abortController.signal.aborted) {
+      showToast(
+        `Cited by refresh stopped (${updatedPapersCount} updated, ${newEdges.length} new links).`
+      );
+    } else {
+      showToast(
+        `Cited by refreshed: ${updatedPapersCount} updated, ${newEdges.length} new links${
+          newPapers.length ? `, ${newPapers.length} citing papers imported` : ''
+        }.`
+      );
+    }
+  };
+
+  const handleStopRefreshCitedBy = () => {
+    citedByAbortRef.current?.abort();
+  };
+
   const handleUpdateMetadata = (
     paperId: string,
     updates: Partial<
       Pick<Paper, 'title' | 'authors' | 'year' | 'venue' | 'volume' | 'issue' | 'pages' | 'doi' | 'pdfUrl' | 'abstract'>
-    >
+    > & { plainText?: string }
   ) => {
+    const { plainText, ...paperUpdates } = updates;
     let updated: Paper | undefined;
     setPapers((prev) =>
       prev.map((p) => {
         if (p.id === paperId) {
           updated = {
             ...p,
-            ...updates,
-            doi: updates.doi !== undefined ? normalizeDoi(updates.doi) : p.doi,
+            ...paperUpdates,
+            doi: paperUpdates.doi !== undefined ? normalizeDoi(paperUpdates.doi) : p.doi,
             updatedAt: new Date().toISOString(),
           };
           return updated;
@@ -856,8 +1879,31 @@ export default function App() {
         return p;
       })
     );
+    if (plainText !== undefined) {
+      const cleaned = plainText.trim();
+      if (cleaned.length > 0) {
+        void savePdfText(paperId, cleaned);
+        void uploadTextToDriveBg(paperId, cleaned);
+        setPdfTexts((prev) => ({ ...prev, [paperId]: cleaned }));
+      } else {
+        void deletePdfText(paperId);
+        const existingTextRef = driveTextFilesRef.current[paperId];
+        delete driveTextFilesRef.current[paperId];
+        refreshDriveAssetCounts();
+        const token = getAccessToken();
+        if (token && existingTextRef) {
+          void deleteDriveFile(token, existingTextRef.driveFileId).catch((err) => handleDriveAuthFailure(err));
+        }
+        setPdfTexts((prev) => {
+          const next = { ...prev };
+          delete next[paperId];
+          return next;
+        });
+      }
+    }
     if (updated) {
       syncPaperIfSignedIn(updated);
+      scheduleCompanionSync(updated, { metadata: true });
       if (updated.pdfUrl && !updated.localPdfId) {
         void autoAttachAndIndexPdf(updated);
       }
@@ -893,12 +1939,14 @@ export default function App() {
   ) => {
     const id = `pdfpaper-${Date.now().toString(36)}`;
     const pdfId = `blob-${id}`;
-    await savePdfBlob(pdfId, file, file.name);
+    const pdfName = formatPdfFilename(paperData.title || file.name, paperData.year);
+    await savePdfBlob(pdfId, file, pdfName);
+    void uploadPdfToDriveBg(pdfId, id, file, pdfName);
     const created: Paper = {
       ...paperData,
       id,
       localPdfId: pdfId,
-      localPdfName: file.name,
+      localPdfName: pdfName,
       localPdfSize: file.size,
       isOpenAccess: true,
       addedAt: new Date().toISOString(),
@@ -910,12 +1958,13 @@ export default function App() {
     syncPaperIfSignedIn(created);
     if (extractedText && extractedText.trim().length > 0) {
       await savePdfText(id, extractedText);
+      void uploadTextToDriveBg(id, extractedText);
       setPdfTexts((prev) => ({ ...prev, [id]: extractedText }));
     } else {
-      void indexPdfTextInBackground(id, { file, fileName: file.name });
+      void indexPdfTextInBackground(id, { file, fileName: pdfName });
     }
     setActiveTab('library');
-    showToast(`Added "${file.name}" to library.`);
+    showToast(`Added "${pdfName}" to library.`);
   };
 
   const mergeReferencesForPaper = useCallback(
@@ -1197,11 +2246,13 @@ export default function App() {
       let updatedParent = paper;
       if (uploadedFile && !paper.localPdfId) {
         const pdfId = `pdf-${paper.id}-${Date.now()}`;
-        await savePdfBlob(pdfId, uploadedFile, uploadedFile.name);
+        const pdfName = formatPdfFilename(paper.title || uploadedFile.name, paper.year);
+        await savePdfBlob(pdfId, uploadedFile, pdfName);
+        void uploadPdfToDriveBg(pdfId, paper.id, uploadedFile, pdfName);
         updatedParent = {
           ...paper,
           localPdfId: pdfId,
-          localPdfName: uploadedFile.name,
+          localPdfName: pdfName,
           localPdfSize: uploadedFile.size,
           isOpenAccess: true,
           updatedAt: new Date().toISOString(),
@@ -1345,84 +2396,38 @@ export default function App() {
     showToast(`Added extracted reference to "${folderName}" and linked citation edge.`);
   };
 
-  const handleDownloadZip = async () => {
-    setZipProgress('Preparing categorized library archive…');
-    try {
-      const result = await exportLibraryAsCategorizedZip(papers, folders, (msg) =>
-        setZipProgress(msg)
-      );
-      showToast(
-        `ZIP ready: ${result.attachedCount} local + ${result.downloadedCount} OA PDFs packaged${
-          result.failedCount ? ` (${result.failedCount} publisher-blocked; metadata saved)` : ''
-        }.`
-      );
-    } catch (err: unknown) {
-      showToast(err instanceof Error ? err.message : 'ZIP export failed.', 'error');
-    } finally {
-      setZipProgress(null);
-    }
-  };
-
   const handleExportBackup = async () => {
+    setZipProgress('Preparing database ZIP archive…');
     try {
-      const storedTexts = await getAllPdfTexts();
-      let localPdfs: BackupPdfFile[] | undefined;
-      if (includePdfsInBackup) {
-        const blobs = await getAllPdfBlobs();
-        localPdfs = [];
-        for (const item of blobs) {
-          const base64 = await blobToBase64(item.blob);
-          localPdfs.push({
-            id: item.id,
-            name: item.name,
-            mimeType: item.blob.type || 'application/pdf',
-            base64,
-          });
-        }
-      }
-      const backup: WorkspaceBackup = {
-        version: '2.0.0',
-        exportedAt: new Date().toISOString(),
+      const result = await exportDatabaseArchiveZip(
         papers,
         folders,
         edges,
-        pdfTexts: storedTexts,
-        ...(localPdfs ? { localPdfs } : {}),
-        settings: {
-          demoMode: false,
-          activeSources: settings.activeSources,
-          defaultBibStyle: settings.defaultBibStyle,
-          theme: settings.theme,
-          autoCategorizeOnIngest: settings.autoCategorizeOnIngest,
-        },
-      };
-      triggerFileDownload(
-        JSON.stringify(backup),
-        `ScholarGraph_Backup_${new Date().toISOString().slice(0, 10)}.json`,
-        'application/json'
+        settings,
+        includePdfsInBackup,
+        (msg) => setZipProgress(msg)
       );
       showToast(
-        `Backup exported: ${papers.length} papers, ${Object.keys(storedTexts).length} PDF texts${
-          localPdfs ? `, ${localPdfs.length} PDFs` : ''
+        `Database ZIP exported: ${result.paperCount} papers, ${result.metadataCount} metadata, ${result.pdfTextCount} texts, ${result.summaryCount} summaries, ${result.notesCount} notes${
+          includePdfsInBackup ? `, ${result.pdfCount} PDFs` : ''
         }.`
       );
     } catch (err: unknown) {
-      showToast(err instanceof Error ? err.message : 'Backup export failed.', 'error');
+      showToast(err instanceof Error ? err.message : 'Database ZIP export failed.', 'error');
+    } finally {
+      setZipProgress(null);
     }
   };
 
   const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setZipProgress('Importing database archive…');
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as WorkspaceBackup;
-      if (!Array.isArray(parsed.papers) || !Array.isArray(parsed.folders)) {
-        throw new Error('Invalid backup JSON structure.');
-      }
-      const cleanPapers = dedupeById(parsed.papers);
-      const cleanFolders = parsed.folders.length > 0 ? dedupeById(parsed.folders) : [INBOX_FOLDER];
-      const cleanEdges = Array.isArray(parsed.edges) ? dedupeById(parsed.edges) : [];
+      const archive = await importDatabaseArchiveZip(file);
+      const cleanPapers = dedupeById(archive.papers);
+      const cleanFolders = archive.folders.length > 0 ? dedupeById(archive.folders) : [INBOX_FOLDER];
+      const cleanEdges = dedupeById(archive.edges);
 
       setPapers(cleanPapers);
       setFolders(cleanFolders);
@@ -1430,16 +2435,16 @@ export default function App() {
       setSelectedPaperId(cleanPapers[0]?.id || null);
       setGraphFocusPaperId(cleanPapers[0]?.id || null);
 
-      const nextSettings: AppSettings = parsed.settings
-        ? { ...settings, ...parsed.settings, demoMode: false, apiKeys: settings.apiKeys }
+      const nextSettings: AppSettings = archive.settings
+        ? { ...settings, ...archive.settings, demoMode: false, apiKeys: settings.apiKeys }
         : { ...settings, demoMode: false };
       setSettings(nextSettings);
 
       let restoredTexts = 0;
-      if (parsed.pdfTexts && typeof parsed.pdfTexts === 'object') {
-        const entries = Object.entries(parsed.pdfTexts);
-        const textMap: Record<string, string> = {};
-        for (const [paperId, content] of entries) {
+      const textMap: Record<string, string> = {};
+      const textEntries = Object.entries(archive.pdfTexts);
+      if (textEntries.length > 0) {
+        for (const [paperId, content] of textEntries) {
           if (typeof content === 'string' && content.length > 0) {
             await savePdfText(paperId, content);
             textMap[paperId] = content;
@@ -1450,33 +2455,26 @@ export default function App() {
       }
 
       let restoredPdfs = 0;
-      if (Array.isArray(parsed.localPdfs)) {
-        for (const pdf of parsed.localPdfs) {
-          if (pdf?.id && pdf?.base64) {
-            const blob = base64ToBlob(pdf.base64, pdf.mimeType || 'application/pdf');
-            await savePdfBlob(pdf.id, blob, pdf.name || `${pdf.id}.pdf`);
-            restoredPdfs++;
-          }
-        }
+      for (const pdf of archive.localPdfs) {
+        await savePdfBlob(pdf.id, pdf.blob, pdf.name);
+        restoredPdfs++;
       }
 
       await saveWorkspaceState(cleanPapers, cleanFolders, cleanEdges);
 
-      if (authUser) {
-        setCloudSyncing(true);
-        try {
-          await uploadWorkspaceToCloud(
-            authUser.uid,
-            cleanPapers,
-            cleanFolders,
-            cleanEdges,
-            nextSettings,
-            knownCloudIdsRef.current
-          );
-          setNeedsInitialUpload(false);
-          setLastSyncedAt(new Date().toISOString());
-        } finally {
-          setCloudSyncing(false);
+      if (authUser && getAccessToken()) {
+        const mergedTexts = { ...pdfTexts, ...textMap };
+        if (hasDriveDataRef.current) {
+          setConfirmDialog({
+            title: 'Update Google Drive library?',
+            message: `Restored ${cleanPapers.length} papers locally in IndexedDB. Overwrite your existing Google Drive library (ScholarGraph/library.json) with this imported archive and upload restored PDFs/texts?`,
+            confirmLabel: 'Sync to Drive',
+            onConfirm: () => {
+              void runFullDriveSync(cleanPapers, cleanFolders, cleanEdges, nextSettings, mergedTexts);
+            },
+          });
+        } else {
+          await runFullDriveSync(cleanPapers, cleanFolders, cleanEdges, nextSettings, mergedTexts);
         }
       }
 
@@ -1486,7 +2484,9 @@ export default function App() {
         }.`
       );
     } catch (err: unknown) {
-      showToast(err instanceof Error ? err.message : 'Could not import backup.', 'error');
+      showToast(err instanceof Error ? err.message : 'Could not import database archive.', 'error');
+    } finally {
+      setZipProgress(null);
     }
     e.target.value = '';
   };
@@ -1709,19 +2709,19 @@ export default function App() {
               Literature Discovery &amp; Citation Knowledge Graph
             </h1>
             <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-              Sign in to access your personal research library. There is no predefined demo database — every paper, attached PDF, extracted full text, summary, and citation edge belongs exclusively to your account.
+              Sign in with Google to open your personal research library. Your workspace runs locally in IndexedDB and syncs papers, attached PDFs, extracted full text, summaries, and citation edges automatically to your own Google Drive (<span className="font-mono text-xs">ScholarGraph/</span>) — no shared database or predefined demo data.
             </p>
 
             <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-600 dark:text-slate-300">
               <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
-                <Search className="w-4 h-4 text-blue-700 dark:text-blue-400 mb-1.5" />
-                <p className="font-medium text-slate-900 dark:text-slate-100">DOI &amp; PDF Import</p>
-                <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">OpenAlex, Crossref, AI extraction</p>
+                <HardDrive className="w-4 h-4 text-blue-700 dark:text-blue-400 mb-1.5" />
+                <p className="font-medium text-slate-900 dark:text-slate-100">IndexedDB Cache</p>
+                <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">Fast offline-ready local storage</p>
               </div>
               <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
-                <Sparkles className="w-4 h-4 text-blue-700 dark:text-blue-400 mb-1.5" />
-                <p className="font-medium text-slate-900 dark:text-slate-100">AI Summaries</p>
-                <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">Batch briefs &amp; topic reports</p>
+                <Cloud className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mb-1.5" />
+                <p className="font-medium text-slate-900 dark:text-slate-100">Your Google Drive</p>
+                <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">Auto-sync PDFs, texts &amp; library</p>
               </div>
               <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
                 <Network className="w-4 h-4 text-blue-700 dark:text-blue-400 mb-1.5" />
@@ -1730,16 +2730,40 @@ export default function App() {
               </div>
             </div>
 
+            {rememberedUserEmail && !authNotice && (
+              <p className="mt-5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-md px-3 py-2">
+                Reconnect <strong>{rememberedUserEmail}</strong> to resume syncing with Google Drive.
+              </p>
+            )}
+
+            {authNotice && (
+              <p
+                role="alert"
+                className="mt-5 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-md px-3 py-2"
+              >
+                {authNotice}
+              </p>
+            )}
+
             <button
               type="button"
+              disabled={isSigningIn}
               onClick={handleSignIn}
               data-testid="signin-gate-button"
-              className="mt-7 w-full inline-flex items-center justify-center gap-2.5 px-4 py-3 rounded-lg text-sm font-medium bg-slate-950 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white transition-colors"
+              className="mt-7 w-full inline-flex items-center justify-center gap-3 px-4 py-3 rounded-lg text-sm font-medium bg-white text-slate-900 border border-slate-300 hover:bg-slate-50 dark:bg-slate-100 dark:text-slate-950 dark:border-slate-200 dark:hover:bg-white shadow-sm transition-colors disabled:opacity-60"
             >
-              <LogIn className="w-4 h-4" />
-              <span>Sign in with Google</span>
-              <ArrowRight className="w-4 h-4 ml-1" />
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
+                <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+              </svg>
+              <span>{isSigningIn ? 'Connecting Google Drive…' : 'Sign in with Google'}</span>
+              <ArrowRight className="w-4 h-4 ml-1 text-slate-500" />
             </button>
+            <p className="mt-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
+              Uses app-scoped access (<span className="font-mono">drive.file</span>) — ScholarGraph only touches files it creates.
+            </p>
           </div>
         </main>
 
@@ -1762,11 +2786,11 @@ export default function App() {
 
   return (
     <div className="h-screen w-full flex flex-col overflow-hidden bg-[#f7f8fa] dark:bg-[#0e1117] text-slate-900 dark:text-slate-100">
-      {/* Hidden Backup Import Input */}
+      {/* Hidden Database Archive Import Input (.zip or legacy .json) */}
       <input
         ref={backupInputRef}
         type="file"
-        accept=".json,application/json"
+        accept=".zip,application/zip,.json,application/json"
         onChange={handleImportBackupFile}
         className="hidden"
       />
@@ -1841,35 +2865,56 @@ export default function App() {
           <AccountMenu
             user={authUser}
             authReady={authReady}
-            syncing={cloudSyncing}
+            syncing={driveSyncing}
             needsInitialUpload={needsInitialUpload}
+            driveNeedsReconnect={driveNeedsReconnect}
             lastSyncedAt={lastSyncedAt}
             onSignIn={handleSignIn}
+            onReconnectDrive={handleReconnectDrive}
             onSignOut={handleSignOut}
-            onSyncNow={handleCloudSyncNow}
+            onSyncNow={handleDriveSyncNow}
           />
         </div>
       </header>
 
-      {/* Initial Cloud Upload Prompt (shown once when signed in to an empty cloud account) */}
-      {authUser && needsInitialUpload && !uploadBannerDismissed && (
+      {/* Google Drive Reconnect Banner (shown if 1-hour OAuth token expires while working) */}
+      {authUser && driveNeedsReconnect && (
+        <div className="shrink-0 px-4 py-2 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            Google Drive session expired. Changes are saved safely in IndexedDB — reconnect to resume cloud sync.
+          </span>
+          <button
+            type="button"
+            disabled={isSigningIn}
+            onClick={handleReconnectDrive}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-60 font-medium whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3 h-3 ${isSigningIn ? 'animate-spin' : ''}`} />
+            {isSigningIn ? 'Reconnecting…' : 'Reconnect Google Drive'}
+          </button>
+        </div>
+      )}
+
+      {/* Initial Google Drive Upload Prompt (shown once when Drive folder is empty and local data exists) */}
+      {authUser && needsInitialUpload && !uploadBannerDismissed && !driveNeedsReconnect && (
         <div className="shrink-0 px-4 py-2 bg-blue-50 dark:bg-blue-950/50 border-b border-blue-200 dark:border-blue-900 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950 dark:text-blue-100">
           <span>
-            Signed in as <strong>{authUser.email}</strong>. Your cloud library is currently empty — upload your {papers.length} local papers and {folders.length} folders?
+            Signed in as <strong>{authUser.email}</strong>. Your <span className="font-mono">ScholarGraph/</span> Drive folder is empty — upload your {papers.length} local papers, {folders.length} folders, PDFs, and texts?
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={cloudSyncing}
-              onClick={handleCloudSyncNow}
+              disabled={driveSyncing}
+              onClick={handleDriveSyncNow}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-60 font-medium whitespace-nowrap"
             >
               <Upload className="w-3 h-3" />
-              {cloudSyncing ? 'Uploading…' : 'Upload to Cloud'}
+              {driveSyncing ? 'Uploading…' : 'Upload to Google Drive'}
             </button>
             <button
               type="button"
-              aria-label="Dismiss cloud upload banner"
+              aria-label="Dismiss Drive upload banner"
               onClick={() => setUploadBannerDismissed(true)}
               className="p-1 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60"
             >
@@ -1913,13 +2958,21 @@ export default function App() {
           papers={papers}
           selectedFolderId={selectedFolderId}
           selectedTag={selectedTag}
+          libraryFilter={libraryFilter}
           onSelectFolder={(id) => {
             setSelectedFolderId(id);
             if (activeTab === 'search') setActiveTab('library');
           }}
           onSelectTag={(tag) => {
             setSelectedTag(tag);
-            if (tag && activeTab === 'search') setActiveTab('library');
+            if (tag) {
+              setLibraryFilter('all');
+              if (activeTab === 'search') setActiveTab('library');
+            }
+          }}
+          onSelectLibraryFilter={(filter) => {
+            setLibraryFilter(filter);
+            if (activeTab === 'search') setActiveTab('library');
           }}
           onCreateFolder={handleCreateFolder}
           onRenameFolder={handleRenameFolder}
@@ -1936,12 +2989,8 @@ export default function App() {
               false
             )
           }
-          onDownloadZip={handleDownloadZip}
-          onExportBackup={handleExportBackup}
-          onImportBackupClick={() => backupInputRef.current?.click()}
           onOpenNotesReport={() => setNotesReportOpen(true)}
           onOpenSummaryReport={() => setSummaryReportOpen(true)}
-          zipProgress={zipProgress}
         />
 
         <main className="flex-1 min-w-0 h-full overflow-hidden">
@@ -1964,6 +3013,7 @@ export default function App() {
               edges={edges}
               selectedFolderId={selectedFolderId}
               selectedTag={selectedTag}
+              libraryFilter={libraryFilter}
               selectedPaperId={selectedPaperId}
               onSelectPaper={handleSelectPaper}
               onMovePaper={handleMovePaper}
@@ -1972,7 +3022,10 @@ export default function App() {
               onUpdateNotes={handleUpdateNotes}
               onAttachPdf={handleAttachPdf}
               onDownloadPdf={handleDownloadPdf}
-              onViewPdf={(p) => setViewerPaper(p)}
+              onViewPdf={(p, mode = 'pdf') => {
+                setViewerMode(mode);
+                setViewerPaper(p);
+              }}
               onSummarizePaper={handleSummarizePaper}
               onOpenCrawl={(id) => {
                 setCrawlSeedId(id);
@@ -2050,12 +3103,35 @@ export default function App() {
           missingSummaries: missingSummariesCount,
           attachedPdfs: attachedPdfCount,
           indexedPdfTexts: Object.keys(pdfTexts).length,
+          doiOrOpenAlexPapers: papers.filter((p) => Boolean(p.openAlexId || normalizeDoi(p.doi))).length,
+          drivePdfs: driveAssetCounts.pdfs,
+          driveTexts: driveAssetCounts.texts,
+          driveMetadata: driveAssetCounts.metadata,
+          driveSummaries: driveAssetCounts.summary,
+          driveNotes: driveAssetCounts.notes,
         }}
+        driveState={{
+          syncing: driveSyncing,
+          needsReconnect: driveNeedsReconnect,
+          lastSyncedAt,
+          statusMessage: driveStatusMsg,
+          error: driveError,
+          reorganize: reorganizeState,
+        }}
+        onSyncDriveNow={() => void handleDriveSyncNow()}
+        onReorganizeLibrary={handleReorganizeLibrary}
+        onReconnectDrive={() => void handleReconnectDrive()}
         batchState={batchState}
+        citedByState={citedByState}
+        importTopCiting={importTopCiting}
+        onChangeImportTopCiting={setImportTopCiting}
         includePdfsInBackup={includePdfsInBackup}
         onChangeIncludePdfsInBackup={setIncludePdfsInBackup}
+        zipProgress={zipProgress}
         onStartBatchSummarize={handleStartBatchSummarize}
         onStopBatchSummarize={handleStopBatchSummarize}
+        onStartRefreshCitedBy={handleStartRefreshCitedBy}
+        onStopRefreshCitedBy={handleStopRefreshCitedBy}
         onClose={() => setSettingsOpen(false)}
         onSave={(next) => {
           setSettings(next);
@@ -2087,6 +3163,35 @@ export default function App() {
 
       <PdfViewerModal
         paper={viewerPaper}
+        plainText={viewerPaper ? pdfTexts[viewerPaper.id] : undefined}
+        initialMode={viewerMode}
+        extractingText={Boolean(viewerPaper && extractingTextId === viewerPaper.id)}
+        onFetchDrivePdf={handleFetchDrivePdf}
+        onExtractText={async (paper) => {
+          setExtractingTextId(paper.id);
+          try {
+            const result = await readPdfWithGemini({
+              localPdfId: paper.localPdfId,
+              pdfUrl: paper.pdfUrl,
+              fileName: paper.localPdfName || paper.title,
+            });
+            if (result.plainText && result.plainText.trim().length > 0) {
+              await savePdfText(paper.id, result.plainText);
+              void uploadTextToDriveBg(paper.id, result.plainText);
+              setPdfTexts((prev) => ({ ...prev, [paper.id]: result.plainText }));
+              showToast(`Extracted ${result.plainText.length.toLocaleString()} chars of searchable text.`);
+            } else {
+              showToast('No readable text could be extracted from this PDF.', 'error');
+            }
+          } catch (err: unknown) {
+            showToast(
+              err instanceof Error ? err.message : 'Could not extract text from this PDF.',
+              'error'
+            );
+          } finally {
+            setExtractingTextId(null);
+          }
+        }}
         onClose={() => setViewerPaper(null)}
         onDownloadPdf={handleDownloadPdf}
       />
@@ -2118,6 +3223,49 @@ export default function App() {
         }}
         onNotify={showToast}
       />
+
+      {/* Confirmation Modal for Destructive / Overwrite Google Drive Operations */}
+      {confirmDialog && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-dialog-title"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/55 backdrop-blur-[2px] p-4"
+        >
+          <div className="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#151a23] shadow-xl p-5 space-y-4">
+            <h2 id="confirm-dialog-title" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {confirmDialog.title}
+            </h2>
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              {confirmDialog.message}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-3 py-1.5 rounded text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  void fn();
+                }}
+                className={`px-3.5 py-1.5 rounded text-xs font-medium text-white ${
+                  confirmDialog.destructive
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-blue-700 hover:bg-blue-800'
+                }`}
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (

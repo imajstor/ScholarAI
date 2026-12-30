@@ -9,6 +9,7 @@ import {
   exportToCSV,
   exportToRIS,
   formatCitation,
+  formatPdfFilename,
   getFolderPath,
   normalizeDoi,
   parseBibTeX,
@@ -26,6 +27,9 @@ import {
   buildSummaryReportText,
   buildSummaryReportCsv,
   buildSummaryReportHtml,
+  stripDataUrlPrefix,
+  hasPdfMagicHeader,
+  isLikelyValidPdfBytes,
 } from './academicUtils';
 import type { GraphEdge, NotesReportSummary, Paper, TopicFolder } from '../types/scholar';
 
@@ -388,4 +392,57 @@ test('summary report formatters support both by-paper and by-topic views', () =>
   assert.match(html, /Introduces the Transformer architecture\./);
 });
 
+test('PDF validation helpers reject empty, HTML, and malformed payloads while accepting valid headers', () => {
+  const enc = new TextEncoder();
+  const validPdf = enc.encode('%PDF-1.7\n' + '0'.repeat(120) + '\n%%EOF');
+  const preamblePdf = enc.encode('\r\n  %PDF-1.4\n' + 'x'.repeat(120) + '\n%%EOF');
+  const htmlPage = enc.encode('<!doctype html><html><body>Cloudflare challenge</body></html>' + ' '.repeat(120));
+  const tinyPdf = enc.encode('%PDF-1.4\n%%EOF');
+  const empty = new Uint8Array(0);
+
+  assert.equal(hasPdfMagicHeader(validPdf), true);
+  assert.equal(hasPdfMagicHeader(preamblePdf), true);
+  assert.equal(hasPdfMagicHeader(htmlPage), false);
+  assert.equal(hasPdfMagicHeader(empty), false);
+
+  assert.equal(isLikelyValidPdfBytes(validPdf), true);
+  assert.equal(isLikelyValidPdfBytes(preamblePdf), true);
+  assert.equal(isLikelyValidPdfBytes(htmlPage), false);
+  assert.equal(isLikelyValidPdfBytes(tinyPdf), false);
+  assert.equal(isLikelyValidPdfBytes(empty), false);
+
+  assert.equal(stripDataUrlPrefix('data:application/pdf;base64, JVBERi0x\nLjQ= '), 'JVBERi0xLjQ=');
+  assert.equal(stripDataUrlPrefix('  JVBERi0xLjQ=  '), 'JVBERi0xLjQ=');
+});
+
+test('formatPdfFilename caps total length to 60 characters including title start, year, and .pdf', () => {
+  const shortName = formatPdfFilename('Attention Is All You Need', 2017);
+  assert.equal(shortName, 'Attention_Is_All_You_Need_2017.pdf');
+  assert.ok(shortName.length <= 60);
+
+  const longName = formatPdfFilename(
+    'A Very Long Academic Publication Title About Graph Retrieval Augmented Generation and Multi-Hop Citation Networks',
+    2026
+  );
+  assert.ok(longName.length <= 60, `Expected <= 60 chars, got ${longName.length}: ${longName}`);
+  assert.ok(longName.startsWith('A_Very_Long_Academic_Publication_Title'));
+  assert.ok(longName.endsWith('_2026.pdf'));
+  assert.equal(longName.includes('__'), false);
+  assert.equal(longName.includes('_.pdf'), false);
+
+  const diacriticName = formatPdfFilename(
+    'Optimizacija prometnog toka na raskrižjima u gradskim središtima',
+    2025
+  );
+  assert.ok(diacriticName.length <= 60);
+  assert.ok(diacriticName.endsWith('_2025.pdf'));
+  assert.ok(diacriticName.includes('raskrizjima'));
+
+  const fromFilename = formatPdfFilename('downloaded_paper.pdf', 2024);
+  assert.equal(fromFilename, 'downloaded_paper_2024.pdf');
+
+  const noYear = formatPdfFilename('x'.repeat(100));
+  assert.equal(noYear.length, 60);
+  assert.ok(noYear.endsWith('.pdf'));
+});
 

@@ -3,6 +3,7 @@ import {
   AlertCircle,
   BookOpen,
   Check,
+  Copy,
   Download,
   ExternalLink,
   Eye,
@@ -10,6 +11,7 @@ import {
   FolderInput,
   GitBranch,
   GripVertical,
+  Link2,
   NotebookPen,
   Network,
   Pencil,
@@ -37,6 +39,7 @@ interface LibraryViewProps {
   edges: GraphEdge[];
   selectedFolderId: string | 'all';
   selectedTag: string | null;
+  libraryFilter: 'all' | 'summarized' | 'new';
   selectedPaperId: string | null;
   onSelectPaper: (id: string | null) => void;
   onMovePaper: (paperId: string, folderId: string) => void;
@@ -45,7 +48,7 @@ interface LibraryViewProps {
   onUpdateNotes: (paperId: string, notes: string) => void;
   onAttachPdf: (paperId: string, file: File) => Promise<void>;
   onDownloadPdf: (paper: Paper) => Promise<void>;
-  onViewPdf: (paper: Paper) => void;
+  onViewPdf: (paper: Paper, mode?: 'pdf' | 'text') => void;
   onSummarizePaper: (paper: Paper) => Promise<void>;
   onOpenCrawl: (paperId: string) => void;
   onAddExtractedRef: (
@@ -64,7 +67,7 @@ interface LibraryViewProps {
     paperId: string,
     updates: Partial<
       Pick<Paper, 'title' | 'authors' | 'year' | 'venue' | 'volume' | 'issue' | 'pages' | 'doi' | 'pdfUrl' | 'abstract'>
-    >
+    > & { plainText?: string }
   ) => void;
   onExtractRefsFromPdf: (paper: Paper, file?: File) => Promise<void>;
   onViewInGraph: (paperId: string) => void;
@@ -85,6 +88,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   edges,
   selectedFolderId,
   selectedTag,
+  libraryFilter,
   selectedPaperId,
   onSelectPaper,
   onMovePaper,
@@ -130,9 +134,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     doi: '',
     pdfUrl: '',
     abstract: '',
+    plainText: '',
   });
   const [showDoiPrompt, setShowDoiPrompt] = useState(false);
   const [doiInputDraft, setDoiInputDraft] = useState('');
+  const [showAttachDoi, setShowAttachDoi] = useState(false);
+  const [attachDoiDraft, setAttachDoiDraft] = useState('');
+  const [attachDoiError, setAttachDoiError] = useState<string | null>(null);
+  const [notesCopyFeedback, setNotesCopyFeedback] = useState<'abstract' | 'summary' | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refPdfInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -140,6 +149,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setEditingAbstract(false);
     setEditingMetadata(false);
     setShowDoiPrompt(false);
+    setShowAttachDoi(false);
+    setAttachDoiDraft('');
+    setAttachDoiError(null);
+    setNotesCopyFeedback(null);
   }, [selectedPaperId]);
 
   const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
@@ -165,6 +178,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
     return papers
       .filter((p) => {
+        if (libraryFilter === 'summarized' && !p.summary) return false;
+        if (libraryFilter === 'new' && !p.isNew) return false;
         if (folderScope && !folderScope.has(p.folderId)) return false;
         if (selectedTag && !p.tags.includes(selectedTag)) return false;
         if (q) {
@@ -180,7 +195,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         if (sortBy === 'title') return a.title.localeCompare(b.title);
         return b.addedAt.localeCompare(a.addedAt);
       });
-  }, [papers, folders, selectedFolderId, selectedTag, filterText, sortBy, pdfTexts]);
+  }, [papers, folders, selectedFolderId, selectedTag, libraryFilter, filterText, sortBy, pdfTexts]);
 
   const activePaper = useMemo(() => {
     const found = papers.find((p) => p.id === selectedPaperId);
@@ -223,8 +238,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     );
   };
 
+  const unlinkedCites = useMemo(() => {
+    if (!activePaper?.summary?.extractedCitations?.length) return [];
+    const linkedKeys = new Set<string>();
+    for (const p of connectedRefs.cites) {
+      const nd = normalizeDoi(p.doi);
+      if (nd) linkedKeys.add(`doi:${nd}`);
+      linkedKeys.add(`title:${p.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`);
+    }
+    const seen = new Set<string>();
+    return activePaper.summary.extractedCitations.filter((ref) => {
+      const nd = normalizeDoi(ref.doi);
+      const tKey = `title:${ref.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      if (nd && (linkedKeys.has(`doi:${nd}`) || seen.has(`doi:${nd}`))) return false;
+      if (linkedKeys.has(tKey) || seen.has(tKey)) return false;
+      if (nd) seen.add(`doi:${nd}`);
+      seen.add(tKey);
+      return true;
+    });
+  }, [activePaper, connectedRefs.cites]);
+
+  const totalCitesCount = connectedRefs.cites.length + unlinkedCites.length;
+
   const currentFolderName = selectedTag
     ? `Tag: ${selectedTag}`
+    : libraryFilter === 'summarized'
+    ? 'AI Summarized'
+    : libraryFilter === 'new'
+    ? 'New Publications'
     : selectedFolderId === 'all'
     ? 'All Publications'
     : folderMap.get(selectedFolderId)?.name || 'Library';
@@ -502,6 +543,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           doi: activePaper.doi || '',
                           pdfUrl: activePaper.pdfUrl || '',
                           abstract: activePaper.abstract || '',
+                          plainText: pdfTexts[activePaper.id] || '',
                         });
                       }
                       setEditingMetadata((v) => !v);
@@ -605,7 +647,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   View in Graph
                 </button>
 
-                {activePaper.doi && (
+                {activePaper.doi ? (
                   <button
                     type="button"
                     disabled={fetchingDoiId === activePaper.id}
@@ -615,6 +657,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${fetchingDoiId === activePaper.id ? 'animate-spin' : ''}`} />
                     {fetchingDoiId === activePaper.id ? 'Loading DOI…' : 'Fetch DOI'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachDoiError(null);
+                      setAttachDoiDraft('');
+                      setShowAttachDoi((v) => !v);
+                    }}
+                    title="Attach a DOI to this paper so you can fetch its metadata and references"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors whitespace-nowrap"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    Attach DOI
                   </button>
                 )}
 
@@ -638,7 +694,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <>
                     <button
                       type="button"
-                      onClick={() => onViewPdf(activePaper)}
+                      onClick={() => onViewPdf(activePaper, 'pdf')}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
                     >
                       <Eye className="w-3.5 h-3.5" />
@@ -654,7 +710,93 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </button>
                   </>
                 )}
+
+                {(activePaper.localPdfId || activePaper.pdfUrl || Boolean(pdfTexts[activePaper.id])) && (
+                  <button
+                    type="button"
+                    onClick={() => onViewPdf(activePaper, 'text')}
+                    title="View extracted plain-text version of the PDF"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    View Text
+                  </button>
+                )}
               </div>
+
+              {showAttachDoi && !activePaper.doi && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const normalized = normalizeDoi(attachDoiDraft);
+                    if (!normalized) {
+                      setAttachDoiError('Enter a valid DOI (e.g. 10.1038/s41586-021-03819-2 or https://doi.org/...).');
+                      return;
+                    }
+                    onUpdateMetadata(activePaper.id, { doi: normalized });
+                    setShowAttachDoi(false);
+                    setAttachDoiDraft('');
+                    setAttachDoiError(null);
+                  }}
+                  className="mt-2 p-2.5 rounded-md border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/30 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      autoFocus
+                      type="text"
+                      value={attachDoiDraft}
+                      onChange={(e) => {
+                        setAttachDoiDraft(e.target.value);
+                        if (attachDoiError) setAttachDoiError(null);
+                      }}
+                      placeholder="10.xxxx/... or https://doi.org/..."
+                      aria-label="Attach DOI"
+                      className="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Save DOI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const normalized = normalizeDoi(attachDoiDraft);
+                        if (!normalized) {
+                          setAttachDoiError('Enter a valid DOI (e.g. 10.1038/s41586-021-03819-2).');
+                          return;
+                        }
+                        const updatedPaper = { ...activePaper, doi: normalized };
+                        onUpdateMetadata(activePaper.id, { doi: normalized });
+                        setShowAttachDoi(false);
+                        setAttachDoiDraft('');
+                        setAttachDoiError(null);
+                        void onFetchFromDoi(updatedPaper);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Save & Fetch
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Cancel attach DOI"
+                      onClick={() => {
+                        setShowAttachDoi(false);
+                        setAttachDoiError(null);
+                      }}
+                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {attachDoiError && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">{attachDoiError}</p>
+                  )}
+                </form>
+              )}
 
               {/* Deep links & Folder selector */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs">
@@ -705,9 +847,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     ? ` (${(activePaper.localPdfSize / 1024).toFixed(0)} KB)`
                     : ''}
                   {pdfTexts[activePaper.id] && (
-                    <span className="ml-1 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400">
-                      · indexed for search ({pdfTexts[activePaper.id].length.toLocaleString()} chars)
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onViewPdf(activePaper, 'text')}
+                      className="ml-1 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      · view extracted text ({pdfTexts[activePaper.id].length.toLocaleString()} chars)
+                    </button>
                   )}
                 </p>
               )}
@@ -731,6 +877,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       doi: normalizeDoi(metaDraft.doi) || undefined,
                       pdfUrl: metaDraft.pdfUrl.trim() || undefined,
                       abstract: metaDraft.abstract.trim(),
+                      plainText: metaDraft.plainText,
                     });
                     setEditingMetadata(false);
                   }}
@@ -865,6 +1012,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       value={metaDraft.abstract}
                       onChange={(e) => setMetaDraft({ ...metaDraft, abstract: e.target.value })}
                       className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="meta-plain-text"
+                        className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                      >
+                        Article Text (Plain Text / Searchable)
+                      </label>
+                      <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {metaDraft.plainText.length.toLocaleString()} chars
+                      </span>
+                    </div>
+                    <textarea
+                      id="meta-plain-text"
+                      rows={8}
+                      value={metaDraft.plainText}
+                      onChange={(e) => setMetaDraft({ ...metaDraft, plainText: e.target.value })}
+                      placeholder="Paste or edit the full article text in plain-text format. Saved locally for search, View Text, and AI summarization."
+                      className="w-full px-2.5 py-2 text-xs font-scholar-serif leading-relaxed rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 outline-none focus:border-blue-500"
                     />
                   </div>
                   <div className="flex justify-end gap-2">
@@ -1180,7 +1348,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <GitBranch className="w-3.5 h-3.5" />
                   References
                   <span className="font-mono font-normal tabular-nums text-slate-400 dark:text-slate-500">
-                    ({connectedRefs.cites.length + connectedRefs.citedBy.length + (activePaper.summary?.extractedCitations?.length || 0)})
+                    ({totalCitesCount + connectedRefs.citedBy.length})
                   </span>
                 </h2>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1213,12 +1381,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Click any reference to open · Drag onto a folder to organize
+                Click any reference to open · Drag onto a folder to organize · Use Add to import references into your library
               </p>
 
-              {connectedRefs.cites.length === 0 &&
-              connectedRefs.citedBy.length === 0 &&
-              (!activePaper.summary?.extractedCitations || activePaper.summary.extractedCitations.length === 0) ? (
+              {totalCitesCount === 0 && connectedRefs.citedBy.length === 0 ? (
                 <div className="p-4 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     No linked or extracted references yet for this paper.
@@ -1245,11 +1411,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               ) : (
                 <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800">
-                  {connectedRefs.cites.length > 0 && (
-                    <div className="p-4 space-y-2">
-                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Cites in Library ({connectedRefs.cites.length})
-                      </h3>
+                  {/* Cites Section */}
+                  <div className="p-4 space-y-2">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Cites ({totalCitesCount})
+                    </h3>
+                    {totalCitesCount === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        No outgoing references linked yet.
+                      </p>
+                    ) : (
                       <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
                         {connectedRefs.cites.map((refPaper) => {
                           const refFolder = folderMap.get(refPaper.folderId);
@@ -1261,93 +1432,45 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                 e.dataTransfer.setData('text/scholargraph-paper', refPaper.id);
                                 e.dataTransfer.effectAllowed = 'move';
                               }}
-                              className="group py-2 flex items-start gap-2 rounded px-1 -mx-1 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                              className="group py-2 flex items-start justify-between gap-2 rounded px-1 -mx-1 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
                             >
-                              <GripVertical
-                                aria-hidden="true"
-                                className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"
-                              />
+                              <div className="flex items-start gap-2 min-w-0 flex-1">
+                                <GripVertical
+                                  aria-hidden="true"
+                                  className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectPaper(refPaper.id)}
+                                  className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                >
+                                  <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                    {refPaper.title}
+                                  </p>
+                                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                    {formatAuthorsShort(refPaper.authors)} ·{' '}
+                                    <span className="font-mono tabular-nums">{refPaper.year}</span>
+                                    {refFolder && (
+                                      <>
+                                        {' · '}
+                                        <span style={{ color: refFolder.color }}>{refFolder.name}</span>
+                                      </>
+                                    )}
+                                  </p>
+                                </button>
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => onSelectPaper(refPaper.id)}
-                                className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
                               >
-                                <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
-                                  {refPaper.title}
-                                </p>
-                                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                  {formatAuthorsShort(refPaper.authors)} ·{' '}
-                                  <span className="font-mono tabular-nums">{refPaper.year}</span>
-                                  {refFolder && (
-                                    <>
-                                      {' · '}
-                                      <span style={{ color: refFolder.color }}>{refFolder.name}</span>
-                                    </>
-                                  )}
-                                </p>
+                                Open
                               </button>
                             </li>
                           );
                         })}
-                      </ul>
-                    </div>
-                  )}
 
-                  {connectedRefs.citedBy.length > 0 && (
-                    <div className="p-4 space-y-2">
-                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Cited By in Library ({connectedRefs.citedBy.length})
-                      </h3>
-                      <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                        {connectedRefs.citedBy.map((refPaper) => {
-                          const refFolder = folderMap.get(refPaper.folderId);
-                          return (
-                            <li
-                              key={refPaper.id}
-                              draggable
-                              onDragStart={(e) => {
-                                e.dataTransfer.setData('text/scholargraph-paper', refPaper.id);
-                                e.dataTransfer.effectAllowed = 'move';
-                              }}
-                              className="group py-2 flex items-start gap-2 rounded px-1 -mx-1 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-                            >
-                              <GripVertical
-                                aria-hidden="true"
-                                className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => onSelectPaper(refPaper.id)}
-                                className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
-                              >
-                                <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
-                                  {refPaper.title}
-                                </p>
-                                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                  {formatAuthorsShort(refPaper.authors)} ·{' '}
-                                  <span className="font-mono tabular-nums">{refPaper.year}</span>
-                                  {refFolder && (
-                                    <>
-                                      {' · '}
-                                      <span style={{ color: refFolder.color }}>{refFolder.name}</span>
-                                    </>
-                                  )}
-                                </p>
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
-
-                  {activePaper.summary?.extractedCitations && activePaper.summary.extractedCitations.length > 0 && (
-                    <div className="p-4 space-y-2">
-                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Extracted Referenced Works ({activePaper.summary.extractedCitations.length})
-                      </h3>
-                      <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                        {activePaper.summary.extractedCitations.map((ref, idx) => {
+                        {unlinkedCites.map((ref, idx) => {
                           const existing = findExistingRefPaper(ref.title, ref.doi);
                           const dragPayload = JSON.stringify({
                             title: ref.title,
@@ -1418,7 +1541,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                     );
                                   }
                                 }}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border whitespace-nowrap shrink-0 transition-colors ${
+                                  existing
+                                    ? 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400'
+                                    : 'border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+                                }`}
                               >
                                 {existing ? (
                                   'Open'
@@ -1433,33 +1560,162 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           );
                         })}
                       </ul>
-                    </div>
-                  )}
+                    )}
+                  </div>
+
+                  {/* Cited By Section */}
+                  <div className="p-4 space-y-2">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Cited by ({connectedRefs.citedBy.length})
+                    </h3>
+                    {connectedRefs.citedBy.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        No citing papers linked in your library yet.
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                        {connectedRefs.citedBy.map((refPaper) => {
+                          const refFolder = folderMap.get(refPaper.folderId);
+                          return (
+                            <li
+                              key={refPaper.id}
+                              draggable
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData('text/scholargraph-paper', refPaper.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                              }}
+                              className="group py-2 flex items-start justify-between gap-2 rounded px-1 -mx-1 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                            >
+                              <div className="flex items-start gap-2 min-w-0 flex-1">
+                                <GripVertical
+                                  aria-hidden="true"
+                                  className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectPaper(refPaper.id)}
+                                  className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                >
+                                  <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                    {refPaper.title}
+                                  </p>
+                                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                    {formatAuthorsShort(refPaper.authors)} ·{' '}
+                                    <span className="font-mono tabular-nums">{refPaper.year}</span>
+                                    {refFolder && (
+                                      <>
+                                        {' · '}
+                                        <span style={{ color: refFolder.color }}>{refFolder.name}</span>
+                                      </>
+                                    )}
+                                  </p>
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onSelectPaper(refPaper.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                              >
+                                Open
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
                 </div>
               )}
             </section>
 
             {/* Research Notes */}
             <section className="space-y-2 pb-6">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="paper-research-notes"
                   className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
                 >
                   Personal Reading Notes
                 </label>
-                <button
-                  type="button"
-                  onClick={onOpenNotesReport}
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11.5px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                >
-                  <NotebookPen className="w-3 h-3" />
-                  Notes Report
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!activePaper.abstract || !activePaper.abstract.trim()}
+                    onClick={() => {
+                      const snippet = `Abstract:\n${activePaper.abstract.trim()}`;
+                      const current = (activePaper.notes || '').trim();
+                      onUpdateNotes(activePaper.id, current ? `${current}\n\n${snippet}` : snippet);
+                      setNotesCopyFeedback('abstract');
+                      setTimeout(() => setNotesCopyFeedback(null), 1600);
+                    }}
+                    title="Copy abstract into Personal Reading Notes"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-40 transition-colors whitespace-nowrap"
+                  >
+                    {notesCopyFeedback === 'abstract' ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-600" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        From Abstract
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activePaper.summary}
+                    onClick={() => {
+                      if (!activePaper.summary) return;
+                      const s = activePaper.summary;
+                      const formatted = [
+                        'AI Summary:',
+                        `TL;DR: ${s.tldr}`,
+                        s.researchProblem ? `Research Problem: ${s.researchProblem}` : '',
+                        s.methodology ? `Methodology: ${s.methodology}` : '',
+                        s.keyFindings?.length
+                          ? `Key Findings:\n${s.keyFindings.map((f) => `- ${f}`).join('\n')}`
+                          : '',
+                        s.limitationsAndFutureWork
+                          ? `Limitations & Future Work: ${s.limitationsAndFutureWork}`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join('\n\n');
+                      const current = (activePaper.notes || '').trim();
+                      onUpdateNotes(activePaper.id, current ? `${current}\n\n${formatted}` : formatted);
+                      setNotesCopyFeedback('summary');
+                      setTimeout(() => setNotesCopyFeedback(null), 1600);
+                    }}
+                    title="Copy AI Summary into Personal Reading Notes"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-40 transition-colors whitespace-nowrap"
+                  >
+                    {notesCopyFeedback === 'summary' ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-600" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                        From AI Summary
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenNotesReport}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11.5px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-blue-400 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                  >
+                    <NotebookPen className="w-3 h-3" />
+                    Notes Report
+                  </button>
+                </div>
               </div>
               <textarea
                 id="paper-research-notes"
-                rows={4}
+                rows={5}
                 value={activePaper.notes || ''}
                 onChange={(e) => onUpdateNotes(activePaper.id, e.target.value)}
                 placeholder="Capture observations, critiques, or connections to your manuscript…"

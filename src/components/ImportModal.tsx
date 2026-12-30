@@ -5,6 +5,7 @@ import { normalizeDoi, parseBibTeX } from '../utils/academicUtils';
 import {
   enrichPaperFromDoi,
   isPlaceholderAbstract,
+  isValidPdfBlob,
   readPdfWithGemini,
   searchOpenAlexByQuery,
   type DoiEnrichmentResult,
@@ -84,9 +85,19 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     onClose();
   };
 
-  const handlePdfPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePdfPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = '';
+    const valid = await isValidPdfBlob(file);
+    if (!valid) {
+      setPdfFile(null);
+      setPdfAutofillMessage({
+        text: 'This file is empty, corrupted, or not a valid PDF document (missing %PDF header).',
+        kind: 'error',
+      });
+      return;
+    }
     setPdfFile(file);
     setPdfAutofillMessage(null);
     setOpenAlexMatches([]);
@@ -94,7 +105,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     if (!pdfTitle) {
       setPdfTitle(file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim());
     }
-    e.target.value = '';
   };
 
   const applyCandidateToPdfForm = (cand: Omit<Paper, 'folderId' | 'addedAt'>, sourceLabel: string) => {

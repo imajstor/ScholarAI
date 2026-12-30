@@ -75,6 +75,79 @@ async function runInteractionWithFallback(
   throw lastError;
 }
 
+function isMalformedMediaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /unable to process input|empty, corrupted, or malformed|invalid argument.*pdf|document.*corrupt/i.test(
+    msg
+  );
+}
+
+function isValidPdfBuffer(buffer: Buffer): boolean {
+  if (!buffer || buffer.byteLength < 100) return false;
+  const limit = Math.min(buffer.byteLength, 1024);
+  for (let i = 0; i <= limit - 5; i++) {
+    if (
+      buffer[i] === 0x25 && // %
+      buffer[i + 1] === 0x50 && // P
+      buffer[i + 2] === 0x44 && // D
+      buffer[i + 3] === 0x46 && // F
+      buffer[i + 4] === 0x2d // -
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function looksLikeHtmlOrXml(buffer: Buffer): boolean {
+  const head = buffer.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+  return (
+    head.startsWith('<!doctype') ||
+    head.startsWith('<html') ||
+    head.startsWith('<?xml') ||
+    head.startsWith('{')
+  );
+}
+
+function validateAndCleanPdfBase64(
+  raw: string
+): { ok: true; base64: string; bytes: Buffer } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf(',');
+  const cleaned = (
+    trimmed.startsWith('data:') && commaIdx !== -1 ? trimmed.slice(commaIdx + 1) : trimmed
+  ).replace(/\s+/g, '');
+
+  if (!cleaned) {
+    return { ok: false, error: 'The PDF data is empty.' };
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(cleaned, 'base64');
+  } catch {
+    return { ok: false, error: 'The PDF data is not valid base64.' };
+  }
+
+  if (bytes.byteLength < 100) {
+    return {
+      ok: false,
+      error: 'The PDF file appears empty or truncated (smaller than 100 bytes).',
+    };
+  }
+
+  if (!isValidPdfBuffer(bytes)) {
+    return {
+      ok: false,
+      error: looksLikeHtmlOrXml(bytes)
+        ? 'The downloaded or selected file is a web page / error response rather than a valid PDF document (the publisher may have blocked direct download).'
+        : 'The selected file is not a valid PDF document (missing %PDF header) or may be corrupted.',
+    };
+  }
+
+  return { ok: true, base64: bytes.toString('base64'), bytes };
+}
+
 function respondWithGeminiError(
   res: express.Response,
   err: unknown,
@@ -93,8 +166,17 @@ function respondWithGeminiError(
         : 'Daily Gemini free-tier quota has been reached. Please retry later or upgrade your API tier at https://aistudio.google.com/rate-limit.',
     });
   }
+  if (isMalformedMediaError(err)) {
+    console.warn(`${label} rejected malformed/unreadable PDF input:`, message);
+    return res.status(422).json({
+      code: 'INVALID_PDF',
+      error:
+        'The PDF file could not be processed because it is empty, corrupted, password-protected, or malformed. Try re-uploading a valid PDF.',
+    });
+  }
+  const status = /\b400\b/.test(message) ? 400 : 500;
   console.error(`${label} error:`, message);
-  return res.status(500).json({ error: message });
+  return res.status(status).json({ error: message });
 }
 
 function isSafeExternalUrl(rawUrl: string): boolean {
@@ -157,9 +239,19 @@ async function startServer() {
         pdfMimeType,
       } = req.body ?? {};
 
-      if (!title && !abstract && !fullText && !pdfBase64) {
+      let validatedPdfBase64: string | null = null;
+      if (typeof pdfBase64 === 'string' && pdfBase64.trim()) {
+        const checked = validateAndCleanPdfBase64(pdfBase64);
+        if (checked.ok) {
+          validatedPdfBase64 = checked.base64;
+        } else {
+          console.warn('Summarize skipped invalid PDF attachment:', checked.error);
+        }
+      }
+
+      if (!title && !abstract && !fullText && !validatedPdfBase64) {
         return res.status(400).json({
-          error: 'Provide at least a paper title, abstract, text excerpt, or PDF file.',
+          error: 'Provide at least a paper title, abstract, text excerpt, or valid PDF file.',
         });
       }
 
@@ -176,12 +268,12 @@ async function startServer() {
         .filter(Boolean)
         .join('\n\n');
 
-      const inputContent = pdfBase64
+      const inputContent = validatedPdfBase64
         ? [
             {
               type: 'document' as const,
               mime_type: String(pdfMimeType || 'application/pdf'),
-              data: String(pdfBase64),
+              data: validatedPdfBase64,
             },
             {
               type: 'text' as const,
@@ -600,6 +692,12 @@ async function startServer() {
         });
       }
 
+      const validated = validateAndCleanPdfBase64(base64Data);
+      if (!validated.ok) {
+        return res.status(422).json({ code: 'INVALID_PDF', error: validated.error });
+      }
+      base64Data = validated.base64;
+
       const { outputText: rawText, modelUsed } = await runInteractionWithFallback(ai, {
         system_instruction:
           'You are an academic bibliographer. Extract ALL referenced works listed in the References / Bibliography section of the provided PDF document (up to 150 unique entries). Do not truncate early if more than 40 references are present. Do not fabricate titles, authors, years, venues, or DOIs. Return structured JSON.',
@@ -744,6 +842,12 @@ async function startServer() {
           error: 'PDF exceeds the 12 MB limit for automatic text extraction.',
         });
       }
+
+      const validated = validateAndCleanPdfBase64(base64Data);
+      if (!validated.ok) {
+        return res.status(422).json({ code: 'INVALID_PDF', error: validated.error });
+      }
+      base64Data = validated.base64;
 
       const { outputText: rawText, modelUsed } = await runInteractionWithFallback(ai, {
         system_instruction:
@@ -933,9 +1037,16 @@ async function startServer() {
       if (!upstream.ok) {
         return res.status(upstream.status).json({ error: `Could not fetch PDF (${upstream.status}).` });
       }
-      const contentType = upstream.headers.get('content-type') || 'application/pdf';
       const buffer = Buffer.from(await upstream.arrayBuffer());
-      res.setHeader('Content-Type', contentType);
+      if (!isValidPdfBuffer(buffer)) {
+        return res.status(422).json({
+          code: 'INVALID_PDF',
+          error: looksLikeHtmlOrXml(buffer)
+            ? 'The publisher returned a web page or error response instead of a PDF file.'
+            : 'The remote file is empty, corrupted, or not a valid PDF document.',
+        });
+      }
+      res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.send(buffer);
     } catch (err: unknown) {

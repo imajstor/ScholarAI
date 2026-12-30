@@ -1,10 +1,9 @@
 import React, { useState } from 'react';
 import {
-  Archive,
   BookMarked,
   ChevronDown,
   ChevronRight,
-  Download,
+  Clock,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -14,7 +13,6 @@ import {
   Sparkles,
   Tag,
   Trash2,
-  Upload,
   Check,
   X,
 } from 'lucide-react';
@@ -26,8 +24,10 @@ interface SidebarProps {
   papers: Paper[];
   selectedFolderId: string | 'all';
   selectedTag: string | null;
+  libraryFilter: 'all' | 'summarized' | 'new';
   onSelectFolder: (folderId: string | 'all') => void;
   onSelectTag: (tag: string | null) => void;
+  onSelectLibraryFilter: (filter: 'all' | 'summarized' | 'new') => void;
   onCreateFolder: (name: string, parentId: string | null) => void;
   onRenameFolder: (id: string, name: string) => void;
   onDeleteFolder: (id: string) => void;
@@ -36,12 +36,8 @@ interface SidebarProps {
     payload: { title: string; authors: string[]; year?: number; doi?: string; parentPaperId?: string },
     folderId: string
   ) => void;
-  onDownloadZip: () => void;
-  onExportBackup: () => void;
-  onImportBackupClick: () => void;
   onOpenNotesReport: () => void;
   onOpenSummaryReport: () => void;
-  zipProgress: string | null;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -50,19 +46,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   papers,
   selectedFolderId,
   selectedTag,
+  libraryFilter,
   onSelectFolder,
   onSelectTag,
+  onSelectLibraryFilter,
   onCreateFolder,
   onRenameFolder,
   onDeleteFolder,
   onDropPaperToFolder,
   onDropExtractedRefToFolder,
-  onDownloadZip,
-  onExportBackup,
-  onImportBackupClick,
   onOpenNotesReport,
   onOpenSummaryReport,
-  zipProgress,
 }) => {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({
     'folder-foundation': true,
@@ -115,7 +109,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderFolderRow = (folder: TopicFolder, depth: number) => {
     const kids = childrenOf(folder.id);
     const isExpanded = expanded[folder.id] ?? false;
-    const isSelected = selectedFolderId === folder.id && !selectedTag;
+    const isSelected = selectedFolderId === folder.id && !selectedTag && libraryFilter === 'all';
     const isDragTarget = dragOverId === folder.id;
     const count = countInFolder(folder.id);
     const isEditing = editingId === folder.id;
@@ -225,6 +219,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 onClick={() => {
                   onSelectTag(null);
+                  onSelectLibraryFilter('all');
                   onSelectFolder(folder.id);
                 }}
                 className="flex items-center gap-2 flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
@@ -336,10 +331,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             onClick={() => {
               onSelectTag(null);
+              onSelectLibraryFilter('all');
               onSelectFolder('all');
             }}
             className={`w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[13px] transition-colors ${
-              selectedFolderId === 'all' && !selectedTag
+              selectedFolderId === 'all' && !selectedTag && libraryFilter === 'all'
                 ? 'bg-slate-200/75 text-slate-950 font-medium dark:bg-slate-800 dark:text-slate-50'
                 : 'text-slate-700 hover:bg-slate-200/45 dark:text-slate-300 dark:hover:bg-slate-800/55'
             }`}
@@ -352,15 +348,48 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {papers.length}
             </span>
           </button>
-          <div className="mt-1 flex items-center justify-between px-2 py-1 text-[12px] text-slate-500 dark:text-slate-400">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectTag(null);
+              onSelectFolder('all');
+              onSelectLibraryFilter('summarized');
+            }}
+            className={`mt-0.5 w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[12.5px] transition-colors ${
+              libraryFilter === 'summarized' && !selectedTag
+                ? 'bg-slate-200/75 text-slate-950 font-medium dark:bg-slate-800 dark:text-slate-50'
+                : 'text-slate-700 hover:bg-slate-200/45 dark:text-slate-300 dark:hover:bg-slate-800/55'
+            }`}
+          >
             <span className="flex items-center gap-2">
-              <BookMarked className="w-3.5 h-3.5" />
+              <BookMarked className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
               AI Summarized
             </span>
-            <span className="font-mono text-[11px] tabular-nums">
+            <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
               {papers.filter((p) => Boolean(p.summary)).length}
             </span>
-          </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onSelectTag(null);
+              onSelectFolder('all');
+              onSelectLibraryFilter('new');
+            }}
+            className={`mt-0.5 w-full flex items-center justify-between rounded-md px-2 py-1.5 text-[12.5px] transition-colors ${
+              libraryFilter === 'new' && !selectedTag
+                ? 'bg-slate-200/75 text-slate-950 font-medium dark:bg-slate-800 dark:text-slate-50'
+                : 'text-slate-700 hover:bg-slate-200/45 dark:text-slate-300 dark:hover:bg-slate-800/55'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              New
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+              {papers.filter((p) => Boolean(p.isNew)).length}
+            </span>
+          </button>
           <button
             type="button"
             onClick={onOpenNotesReport}
@@ -485,40 +514,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         )}
-      </div>
-
-      {/* Footer Utilities: Categorized ZIP & Workspace Backup */}
-      <div className="p-3 border-t border-slate-200/90 dark:border-slate-800/90 space-y-1.5 bg-[#eceff3] dark:bg-[#0e1218]">
-        <button
-          type="button"
-          onClick={onDownloadZip}
-          disabled={Boolean(zipProgress) || papers.length === 0}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-medium bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white transition-colors whitespace-nowrap"
-        >
-          <Archive className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{zipProgress ? 'Packaging ZIP…' : 'Download Library ZIP'}</span>
-        </button>
-        {zipProgress && (
-          <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate px-1">{zipProgress}</p>
-        )}
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onExportBackup}
-            className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11.5px] font-medium border border-slate-300/80 text-slate-700 hover:bg-white dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-          >
-            <Download className="w-3 h-3" />
-            Backup
-          </button>
-          <button
-            type="button"
-            onClick={onImportBackupClick}
-            className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11.5px] font-medium border border-slate-300/80 text-slate-700 hover:bg-white dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-          >
-            <Upload className="w-3 h-3" />
-            Restore
-          </button>
-        </div>
       </div>
     </aside>
   );

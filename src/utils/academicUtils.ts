@@ -607,6 +607,32 @@ export function sanitizeFolderSlug(name: string): string {
     .slice(0, 48) || 'Folder';
 }
 
+/**
+ * Formats a PDF filename capped at `maxLength` (default 60) total characters,
+ * preserving the start of the paper title, the publication year, and `.pdf`.
+ */
+export function formatPdfFilename(
+  title: string,
+  year?: number | string,
+  maxLength = 60
+): string {
+  const ext = '.pdf';
+  const rawYear = year !== undefined && year !== null ? String(year).trim() : '';
+  const validYear = /^\d{4}$/.test(rawYear) ? rawYear : '';
+  const suffix = validYear ? `_${validYear}${ext}` : ext;
+  const maxTitleLen = Math.max(1, maxLength - suffix.length);
+
+  const cleanedTitle = (title || '')
+    .replace(/\.pdf$/i, '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  const truncated = cleanedTitle.slice(0, maxTitleLen).replace(/_+$/g, '') || 'paper';
+  return `${truncated}${suffix}`;
+}
+
 export function getFolderPath(folderId: string, folders: TopicFolder[]): string[] {
   const byId = new Map(folders.map((f) => [f.id, f]));
   const parts: string[] = [];
@@ -1574,6 +1600,44 @@ export function buildSummaryReportHtml(
   ${contentHtml}
 </body>
 </html>`;
+}
+
+/**
+ * Strips an optional `data:<mime>;base64,` URI prefix and whitespace from a base64 string.
+ */
+export function stripDataUrlPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf(',');
+  const payload =
+    trimmed.startsWith('data:') && commaIdx !== -1 ? trimmed.slice(commaIdx + 1) : trimmed;
+  return payload.replace(/\s+/g, '');
+}
+
+/**
+ * Checks for the `%PDF-` signature within the first 1024 bytes (ISO 32000 permits leading preamble).
+ */
+export function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.byteLength, 1024);
+  if (limit < 5) return false;
+  for (let i = 0; i <= limit - 5; i++) {
+    if (
+      bytes[i] === 0x25 && // %
+      bytes[i + 1] === 0x50 && // P
+      bytes[i + 2] === 0x44 && // D
+      bytes[i + 3] === 0x46 && // F
+      bytes[i + 4] === 0x2d // -
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if the byte buffer is large enough to be a PDF and starts with a `%PDF-` header.
+ */
+export function isLikelyValidPdfBytes(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 100 && hasPdfMagicHeader(bytes);
 }
 
 

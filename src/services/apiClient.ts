@@ -4,22 +4,40 @@ import type {
   AppSettings,
   Author,
   ExtractedReference,
+  GraphEdge,
   NotesReportEntry,
   NotesReportSummary,
   Paper,
   SearchQueryResult,
   SearchSource,
   TopicFolder,
+  WorkspaceBackup,
 } from '../types/scholar';
 import {
   detectQueryType,
+  formatPdfFilename,
   getFolderPath,
+  isLikelyValidPdfBytes,
   normalizeDoi,
   reconstructOpenAlexAbstract,
   sanitizeFolderSlug,
   stableShortHash,
 } from '../utils/academicUtils';
-import { blobToBase64, getPdfBlob } from './storage';
+import {
+  buildFileIndex,
+  buildUniquePaperBaseNames,
+  formatPaperMetadataText,
+  formatPaperNotesText,
+  formatPaperSummaryText,
+  type PaperFileLinks,
+} from '../utils/driveSyncUtils';
+import {
+  base64ToBlob,
+  blobToBase64,
+  getAllPdfBlobs,
+  getAllPdfTexts,
+  getPdfBlob,
+} from './storage';
 
 type SearchCandidate = Omit<Paper, 'folderId' | 'addedAt'>;
 
@@ -415,6 +433,69 @@ export async function fetchOpenAlexReferences(
     .filter((p): p is SearchCandidate => Boolean(p));
 }
 
+export interface CitedByRefreshResult {
+  openAlexId?: string;
+  citationCount: number;
+  referencedWorks: string[];
+  citingWorks: SearchCandidate[];
+}
+
+export async function refreshCitedByForPaper(
+  paper: Paper,
+  maxCiting = 25,
+  signal?: AbortSignal
+): Promise<CitedByRefreshResult | null> {
+  const normDoi = normalizeDoi(paper.doi);
+  let oaId = paper.openAlexId ? paper.openAlexId.replace('https://openalex.org/', '') : undefined;
+  let citationCount = paper.citationCount;
+  let referencedWorks = paper.referencedWorks || [];
+
+  const lookupUrl = oaId
+    ? `https://api.openalex.org/works/${encodeURIComponent(oaId)}`
+    : normDoi
+    ? `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(normDoi)}`
+    : null;
+
+  if (!lookupUrl) return null;
+
+  const workRes = await fetch(lookupUrl, { signal });
+  if (!workRes.ok) {
+    if (workRes.status === 404) return null;
+    throw new Error(`OpenAlex lookup returned HTTP ${workRes.status}`);
+  }
+  const work: OpenAlexWork = await workRes.json();
+  if (work.id) {
+    oaId = work.id.replace('https://openalex.org/', '');
+  }
+  if (typeof work.cited_by_count === 'number' && Number.isFinite(work.cited_by_count)) {
+    citationCount = work.cited_by_count;
+  }
+  if (Array.isArray(work.referenced_works) && work.referenced_works.length > 0) {
+    referencedWorks = work.referenced_works.map((id) => id.replace('https://openalex.org/', ''));
+  }
+
+  let citingWorks: SearchCandidate[] = [];
+  if (oaId) {
+    const citingUrl = `https://api.openalex.org/works?filter=cites:${encodeURIComponent(
+      oaId
+    )}&per-page=${Math.min(maxCiting, 50)}&sort=cited_by_count:desc`;
+    const citingRes = await fetch(citingUrl, { signal });
+    if (citingRes.ok) {
+      const data = await citingRes.json();
+      citingWorks = ((data.results || []) as OpenAlexWork[])
+        .map(mapOpenAlexWork)
+        .filter((p): p is SearchCandidate => Boolean(p));
+    }
+  }
+
+  return {
+    openAlexId: oaId,
+    citationCount,
+    referencedWorks,
+    citingWorks,
+  };
+}
+
 export async function fetchSemanticScholarReferences(
   paper: Paper,
   maxCount: number,
@@ -767,15 +848,25 @@ export async function enrichPaperFromDoi(
   return { doi, paper: merged, references, sourcesUsed };
 }
 
+export async function isValidPdfBlob(blob: Blob): Promise<boolean> {
+  if (!blob || blob.size < 100) return false;
+  try {
+    const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+    return isLikelyValidPdfBytes(head);
+  } catch {
+    return false;
+  }
+}
+
 export async function requestGeminiSummary(paper: Paper, fullText?: string): Promise<AISummary> {
   let pdfBase64: string | undefined;
   let pdfMimeType: string | undefined;
 
   if (paper.localPdfId) {
     const stored = await getPdfBlob(paper.localPdfId);
-    if (stored && stored.blob.size < 10 * 1024 * 1024) {
+    if (stored && stored.blob.size < 10 * 1024 * 1024 && (await isValidPdfBlob(stored.blob))) {
       pdfBase64 = await blobToBase64(stored.blob);
-      pdfMimeType = stored.blob.type || 'application/pdf';
+      pdfMimeType = 'application/pdf';
     }
   }
 
@@ -863,16 +954,22 @@ export async function extractReferencesFromPdf(
     if (uploadedFile.size > 12 * 1024 * 1024) {
       throw new Error('Selected PDF exceeds the 12 MB limit for reference extraction.');
     }
+    if (!(await isValidPdfBlob(uploadedFile))) {
+      throw new Error('The selected file is empty, corrupted, or not a valid PDF document.');
+    }
     pdfBase64 = await blobToBase64(uploadedFile);
-    pdfMimeType = uploadedFile.type || 'application/pdf';
+    pdfMimeType = 'application/pdf';
   } else if (paper.localPdfId) {
     const stored = await getPdfBlob(paper.localPdfId);
     if (stored) {
       if (stored.blob.size > 12 * 1024 * 1024) {
         throw new Error('Attached PDF exceeds the 12 MB limit for reference extraction.');
       }
+      if (!(await isValidPdfBlob(stored.blob))) {
+        throw new Error('The attached file is empty, corrupted, or not a valid PDF document. Please re-upload a valid PDF.');
+      }
       pdfBase64 = await blobToBase64(stored.blob);
-      pdfMimeType = stored.blob.type || 'application/pdf';
+      pdfMimeType = 'application/pdf';
     }
   } else if (paper.pdfUrl) {
     pdfUrl = paper.pdfUrl;
@@ -930,16 +1027,22 @@ export async function readPdfWithGemini(
     if (source.file.size > 12 * 1024 * 1024) {
       throw new Error('Selected PDF exceeds the 12 MB limit for AI text extraction.');
     }
+    if (!(await isValidPdfBlob(source.file))) {
+      throw new Error('The selected file is empty, corrupted, or not a valid PDF document.');
+    }
     pdfBase64 = await blobToBase64(source.file);
-    pdfMimeType = source.file.type || 'application/pdf';
+    pdfMimeType = 'application/pdf';
   } else if (source.localPdfId) {
     const stored = await getPdfBlob(source.localPdfId);
     if (stored) {
       if (stored.blob.size > 12 * 1024 * 1024) {
         throw new Error('Attached PDF exceeds the 12 MB limit for AI text extraction.');
       }
+      if (!(await isValidPdfBlob(stored.blob))) {
+        throw new Error('The attached file is empty, corrupted, or not a valid PDF document. Please re-upload a valid PDF.');
+      }
       pdfBase64 = await blobToBase64(stored.blob);
-      pdfMimeType = stored.blob.type || 'application/pdf';
+      pdfMimeType = 'application/pdf';
     }
   } else if (source.pdfUrl) {
     pdfUrl = source.pdfUrl;
@@ -977,16 +1080,14 @@ export async function downloadOaPdfBlob(
   try {
     const res = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(pdfUrl)}`);
     if (!res.ok) return null;
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const blob = await res.blob();
     if (blob.size < 1024 || blob.size > 20 * 1024 * 1024) return null;
-    const looksLikePdf = contentType.includes('pdf') || contentType.includes('octet-stream');
-    if (!looksLikePdf) {
-      // Quick magic byte check (%PDF)
-      const head = await blob.slice(0, 5).text();
-      if (!head.startsWith('%PDF')) return null;
-    }
-    return { blob: blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' }), size: blob.size };
+    // Always verify %PDF- magic header — publishers often return HTML challenges with 200 OK
+    if (!(await isValidPdfBlob(blob))) return null;
+    return {
+      blob: blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' }),
+      size: blob.size,
+    };
   } catch {
     return null;
   }
@@ -1011,13 +1112,20 @@ export function triggerFileDownload(content: string | Blob, filename: string, mi
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function downloadSinglePdf(paper: Paper): Promise<void> {
-  const filename = `${sanitizeFolderSlug(paper.title)}_${paper.year}.pdf`;
+export interface DownloadedPdfResult {
+  blob: Blob;
+  filename: string;
+  fromWeb: boolean;
+}
+
+export async function downloadSinglePdf(paper: Paper): Promise<DownloadedPdfResult> {
+  const filename = formatPdfFilename(paper.title, paper.year);
   if (paper.localPdfId) {
     const stored = await getPdfBlob(paper.localPdfId);
     if (stored) {
-      triggerFileDownload(stored.blob, stored.name || filename);
-      return;
+      const targetName = stored.name || filename;
+      triggerFileDownload(stored.blob, targetName);
+      return { blob: stored.blob, filename: targetName, fromWeb: false };
     }
   }
   if (!paper.pdfUrl) {
@@ -1025,10 +1133,325 @@ export async function downloadSinglePdf(paper: Paper): Promise<void> {
   }
   const proxyRes = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(paper.pdfUrl)}`);
   if (!proxyRes.ok) {
-    throw new Error('Direct download blocked by publisher. Opening PDF URL externally instead.');
+    const errBody = await proxyRes.json().catch(() => ({}));
+    throw new Error(
+      typeof errBody?.error === 'string' && errBody.error.trim()
+        ? errBody.error
+        : 'Direct download blocked by publisher. Opening PDF URL externally instead.'
+    );
   }
-  const blob = await proxyRes.blob();
-  triggerFileDownload(blob, filename, 'application/pdf');
+  const rawBlob = await proxyRes.blob();
+  if (!(await isValidPdfBlob(rawBlob))) {
+    throw new Error(
+      'The publisher returned a web page or invalid file instead of a PDF. Opening PDF URL externally instead.'
+    );
+  }
+  const pdfBlob =
+    rawBlob.type === 'application/pdf'
+      ? rawBlob
+      : new Blob([rawBlob], { type: 'application/pdf' });
+  triggerFileDownload(pdfBlob, filename, 'application/pdf');
+  return { blob: pdfBlob, filename, fromWeb: true };
+}
+
+export interface ImportedDatabaseArchive {
+  papers: Paper[];
+  folders: TopicFolder[];
+  edges: GraphEdge[];
+  settings?: Omit<AppSettings, 'apiKeys'>;
+  pdfTexts: Record<string, string>;
+  localPdfs: { id: string; name: string; mimeType: string; blob: Blob }[];
+}
+
+interface ZipPdfManifestEntry {
+  id: string;
+  name: string;
+  mimeType: string;
+  path: string;
+}
+
+export async function exportDatabaseArchiveZip(
+  papers: Paper[],
+  folders: TopicFolder[],
+  edges: GraphEdge[],
+  settings: AppSettings,
+  includePdfs: boolean,
+  onProgress?: (msg: string) => void
+): Promise<{
+  paperCount: number;
+  pdfTextCount: number;
+  pdfCount: number;
+  metadataCount: number;
+  summaryCount: number;
+  notesCount: number;
+}> {
+  const zip = new JSZip();
+  onProgress?.('Collecting extracted PDF texts…');
+  const pdfTexts = await getAllPdfTexts();
+  const baseNames = buildUniquePaperBaseNames(papers);
+
+  const pdfById = new Map<string, { id: string; blob: Blob; name: string }>();
+  if (includePdfs) {
+    onProgress?.('Reading attached PDFs from local database…');
+    const blobs = await getAllPdfBlobs();
+    for (const item of blobs) pdfById.set(item.id, item);
+  }
+
+  const normalizedPapers = papers.map((p) => {
+    const baseName = baseNames.get(p.id)!;
+    if (p.localPdfId) {
+      return { ...p, localPdfName: `${baseName}.pdf` };
+    }
+    return p;
+  });
+
+  const fileIndex: Record<string, PaperFileLinks> = buildFileIndex(
+    normalizedPapers,
+    baseNames,
+    pdfTexts
+  );
+
+  const pdfManifest: ZipPdfManifestEntry[] = [];
+  let pdfCount = 0;
+  let pdfTextCount = 0;
+  let metadataCount = 0;
+  let summaryCount = 0;
+  let notesCount = 0;
+
+  for (let i = 0; i < normalizedPapers.length; i++) {
+    const paper = normalizedPapers[i];
+    const links = fileIndex[paper.id];
+    const baseName = links.baseName;
+
+    // 1. metadata/<baseName>.txt (always generated for every paper)
+    const metaTxt = formatPaperMetadataText(paper, folders, links);
+    zip.file(links.metadata, metaTxt);
+    metadataCount++;
+
+    // 2. texts/<baseName>.txt (full extracted or manually entered article text)
+    const articleText = pdfTexts[paper.id];
+    if (articleText && articleText.trim().length > 0) {
+      const textPath = `texts/${baseName}.txt`;
+      zip.file(textPath, articleText);
+      links.text = textPath;
+      pdfTextCount++;
+    } else {
+      delete links.text;
+    }
+
+    // 3. summary/<baseName>.txt (AI summary)
+    const summaryTxt = formatPaperSummaryText(paper);
+    if (summaryTxt) {
+      const summaryPath = `summary/${baseName}.txt`;
+      zip.file(summaryPath, summaryTxt);
+      links.summary = summaryPath;
+      summaryCount++;
+    }
+
+    // 4. notes/<baseName>.txt (Personal reading notes)
+    const notesTxt = formatPaperNotesText(paper);
+    if (notesTxt) {
+      const notesPath = `notes/${baseName}.txt`;
+      zip.file(notesPath, notesTxt);
+      links.notes = notesPath;
+      notesCount++;
+    }
+
+    // 5. pdfs/<baseName>.pdf (attached PDF binary)
+    if (includePdfs && paper.localPdfId) {
+      const item = pdfById.get(paper.localPdfId);
+      if (item) {
+        onProgress?.(`Packaging PDF ${pdfCount + 1}/${pdfById.size}…`);
+        const pdfPath = `pdfs/${baseName}.pdf`;
+        zip.file(pdfPath, item.blob);
+        links.pdf = pdfPath;
+        pdfManifest.push({
+          id: item.id,
+          name: `${baseName}.pdf`,
+          mimeType: item.blob.type || 'application/pdf',
+          path: pdfPath,
+        });
+        pdfCount++;
+      } else {
+        delete links.pdf;
+      }
+    }
+  }
+
+  const databasePayload = {
+    version: '4.0.0',
+    exportedAt: new Date().toISOString(),
+    papers: normalizedPapers,
+    folders,
+    edges,
+    settings: {
+      demoMode: false,
+      activeSources: settings.activeSources,
+      defaultBibStyle: settings.defaultBibStyle,
+      theme: settings.theme,
+      autoCategorizeOnIngest: settings.autoCategorizeOnIngest,
+    },
+    fileIndex,
+    pdfManifest,
+  };
+
+  zip.file('library.json', JSON.stringify(databasePayload, null, 2));
+
+  onProgress?.('Compressing database ZIP archive…');
+  const zipBlob = await zip.generateAsync({
+    type: 'blob',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  triggerFileDownload(zipBlob, `ScholarGraph_Database_${dateStamp}.zip`, 'application/zip');
+
+  return {
+    paperCount: normalizedPapers.length,
+    pdfTextCount,
+    pdfCount,
+    metadataCount,
+    summaryCount,
+    notesCount,
+  };
+}
+
+export async function importDatabaseArchiveZip(
+  file: File
+): Promise<ImportedDatabaseArchive> {
+  const lowerName = file.name.toLowerCase();
+
+  // Support legacy JSON backup files (v1/v2)
+  if (lowerName.endsWith('.json') || file.type === 'application/json') {
+    const text = await file.text();
+    const parsed = JSON.parse(text) as WorkspaceBackup;
+    if (!Array.isArray(parsed.papers) || !Array.isArray(parsed.folders)) {
+      throw new Error('Invalid backup JSON structure.');
+    }
+    const localPdfs = Array.isArray(parsed.localPdfs)
+      ? parsed.localPdfs
+          .filter((p) => Boolean(p?.id && p?.base64))
+          .map((p) => ({
+            id: p.id,
+            name: p.name || `${p.id}.pdf`,
+            mimeType: p.mimeType || 'application/pdf',
+            blob: base64ToBlob(p.base64, p.mimeType || 'application/pdf'),
+          }))
+      : [];
+    return {
+      papers: parsed.papers,
+      folders: parsed.folders,
+      edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+      settings: parsed.settings,
+      pdfTexts:
+        parsed.pdfTexts && typeof parsed.pdfTexts === 'object' ? parsed.pdfTexts : {},
+      localPdfs,
+    };
+  }
+
+  const zip = await JSZip.loadAsync(file);
+  const dbEntry = zip.file('library.json') || zip.file('database.json');
+  if (!dbEntry) {
+    throw new Error('Invalid database ZIP archive (missing library.json / database.json).');
+  }
+  const dbRaw = await dbEntry.async('string');
+  const parsed = JSON.parse(dbRaw) as WorkspaceBackup & {
+    fileIndex?: Record<string, PaperFileLinks>;
+    pdfManifest?: ZipPdfManifestEntry[];
+  };
+  if (!Array.isArray(parsed.papers) || !Array.isArray(parsed.folders)) {
+    throw new Error('Invalid library JSON structure inside ZIP archive.');
+  }
+
+  let pdfTexts: Record<string, string> =
+    parsed.pdfTexts && typeof parsed.pdfTexts === 'object' ? { ...parsed.pdfTexts } : {};
+
+  // v4 linked plain texts inside texts/<baseName>.txt
+  if (parsed.fileIndex && typeof parsed.fileIndex === 'object') {
+    for (const [paperId, links] of Object.entries(parsed.fileIndex)) {
+      if (links?.text) {
+        const txtEntry = zip.file(links.text);
+        if (txtEntry) {
+          const content = await txtEntry.async('string');
+          if (content.trim().length > 0) pdfTexts[paperId] = content;
+        }
+      }
+    }
+  }
+
+  // Legacy v3 pdf_texts.json fallback
+  const textsEntry = zip.file('pdf_texts.json');
+  if (textsEntry) {
+    try {
+      const textsObj = JSON.parse(await textsEntry.async('string')) as Record<string, string>;
+      if (textsObj && typeof textsObj === 'object') {
+        pdfTexts = { ...pdfTexts, ...textsObj };
+      }
+    } catch {
+      // ignore malformed pdf_texts.json
+    }
+  }
+
+  const localPdfs: { id: string; name: string; mimeType: string; blob: Blob }[] = [];
+  const loadedPdfIds = new Set<string>();
+
+  // v4 manifest embedded inside library.json
+  const manifestList: ZipPdfManifestEntry[] = [];
+  if (Array.isArray(parsed.pdfManifest)) {
+    manifestList.push(...parsed.pdfManifest);
+  }
+  // Legacy v3 pdf_manifest.json fallback
+  const manifestEntry = zip.file('pdf_manifest.json');
+  if (manifestEntry) {
+    try {
+      const legacyManifest = JSON.parse(await manifestEntry.async('string')) as ZipPdfManifestEntry[];
+      if (Array.isArray(legacyManifest)) manifestList.push(...legacyManifest);
+    } catch {
+      // ignore malformed pdf_manifest.json
+    }
+  }
+
+  for (const item of manifestList) {
+    if (!item?.id || !item?.path || loadedPdfIds.has(item.id)) continue;
+    const entry = zip.file(item.path);
+    if (!entry) continue;
+    const buf = await entry.async('arraybuffer');
+    loadedPdfIds.add(item.id);
+    localPdfs.push({
+      id: item.id,
+      name: item.name || `${item.id}.pdf`,
+      mimeType: item.mimeType || 'application/pdf',
+      blob: new Blob([buf], { type: item.mimeType || 'application/pdf' }),
+    });
+  }
+
+  // Fallback: resolve PDFs directly from fileIndex if pdfManifest wasn't present
+  if (parsed.fileIndex && typeof parsed.fileIndex === 'object') {
+    for (const paper of parsed.papers) {
+      if (!paper.localPdfId || loadedPdfIds.has(paper.localPdfId)) continue;
+      const pdfPath = parsed.fileIndex[paper.id]?.pdf;
+      if (!pdfPath) continue;
+      const entry = zip.file(pdfPath);
+      if (!entry) continue;
+      const buf = await entry.async('arraybuffer');
+      loadedPdfIds.add(paper.localPdfId);
+      localPdfs.push({
+        id: paper.localPdfId,
+        name: `${parsed.fileIndex[paper.id].baseName}.pdf`,
+        mimeType: 'application/pdf',
+        blob: new Blob([buf], { type: 'application/pdf' }),
+      });
+    }
+  }
+
+  return {
+    papers: parsed.papers,
+    folders: parsed.folders,
+    edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+    settings: parsed.settings,
+    pdfTexts,
+    localPdfs,
+  };
 }
 
 export async function exportLibraryAsCategorizedZip(
@@ -1071,7 +1494,7 @@ export async function exportLibraryAsCategorizedZip(
     const paper = papers[i];
     const folderParts = getFolderPath(paper.folderId, folders);
     const dir = folderParts.join('/');
-    const baseName = `${sanitizeFolderSlug(paper.title)}_${paper.year}`;
+    const baseName = formatPdfFilename(paper.title, paper.year).replace(/\.pdf$/i, '');
 
     // Always include a lightweight record summary note inside the topic subfolder
     const noteText = [
