@@ -23,7 +23,7 @@ Private academic literature discovery, PDF indexing, AI summarization, and ego-n
 
 1. Install dependencies:
    ```bash
-   npm ci
+   npm install
    ```
 2. Copy environment variable placeholders:
    ```bash
