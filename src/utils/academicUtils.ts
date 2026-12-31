@@ -1233,7 +1233,7 @@ export function computeEgoSubgraph(
   focusPaperId: string | null,
   papers: Paper[],
   edges: GraphEdge[],
-  maxHops = 3,
+  maxHops = 1,
   includeSimilarity = false
 ): EgoSubgraphResult {
   const safeMaxHops = Math.max(0, Math.min(8, Math.floor(maxHops)));

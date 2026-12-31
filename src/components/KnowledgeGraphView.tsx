@@ -73,7 +73,7 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
   const [topicFilter, setTopicFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [minYear, setMinYear] = useState<number>(2000);
-  const [maxHops, setMaxHops] = useState<number>(3);
+  const [maxHops, setMaxHops] = useState<number>(1);
   const [showSimilarity, setShowSimilarity] = useState<boolean>(true);
   const [showLabels, setShowLabels] = useState<boolean>(true);
 

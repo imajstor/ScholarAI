@@ -320,7 +320,14 @@ test('computeEgoSubgraph returns only focus node and reachable nodes within maxH
     { id: 'sim1', source: 'a', target: 'iso', type: 'similarity', weight: 0.4 },
   ];
 
-  // Default 3 hops (citation only) excludes 'e' (4 hops) and 'iso' (similarity edge)
+  // Default maxHops (1 hop, citation only) returns only focus node 'a' and direct neighbor 'b'
+  const subDefault = computeEgoSubgraph('a', nodes, edges);
+  assert.deepEqual(
+    subDefault.nodes.map((n) => n.id).sort(),
+    ['a', 'b']
+  );
+
+  // Explicit 3 hops (citation only) excludes 'e' (4 hops) and 'iso' (similarity edge)
   const sub3 = computeEgoSubgraph('a', nodes, edges, 3, false);
   assert.deepEqual(
     sub3.nodes.map((n) => n.id).sort(),

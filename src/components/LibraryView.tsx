@@ -43,7 +43,9 @@ interface LibraryViewProps {
   selectedPaperId: string | null;
   onSelectPaper: (id: string | null) => void;
   onMovePaper: (paperId: string, folderId: string) => void;
+  onMovePapers: (paperIds: string[], folderId: string) => void;
   onDeletePaper: (paperId: string) => void;
+  onDeletePapers: (paperIds: string[]) => void;
   onUpdateTags: (paperId: string, tags: string[]) => void;
   onUpdateNotes: (paperId: string, notes: string) => void;
   onAttachPdf: (paperId: string, file: File) => Promise<void>;
@@ -92,7 +94,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   selectedPaperId,
   onSelectPaper,
   onMovePaper,
+  onMovePapers,
   onDeletePaper,
+  onDeletePapers,
   onUpdateTags,
   onUpdateNotes,
   onAttachPdf,
@@ -142,8 +146,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [attachDoiDraft, setAttachDoiDraft] = useState('');
   const [attachDoiError, setAttachDoiError] = useState<string | null>(null);
   const [notesCopyFeedback, setNotesCopyFeedback] = useState<'abstract' | 'summary' | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkTargetFolderId, setBulkTargetFolderId] = useState<string>('');
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refPdfInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const validIds = new Set(papers.map((p) => p.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [papers]);
+
+  useEffect(() => {
+    if (!folders.some((f) => f.id === bulkTargetFolderId)) {
+      setBulkTargetFolderId(folders[0]?.id || '');
+    }
+  }, [folders, bulkTargetFolderId]);
 
   useEffect(() => {
     setEditingAbstract(false);
@@ -196,6 +226,52 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         return b.addedAt.localeCompare(a.addedAt);
       });
   }, [papers, folders, selectedFolderId, selectedTag, libraryFilter, filterText, sortBy, pdfTexts]);
+
+  const visibleIds = useMemo(() => visiblePapers.map((p) => p.id), [visiblePapers]);
+  const selectedVisibleCount = useMemo(
+    () => visibleIds.reduce((count, id) => count + (selectedIds.has(id) ? 1 : 0), 0),
+    [visibleIds, selectedIds]
+  );
+  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const togglePaperSelection = (paperId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(paperId)) next.delete(paperId);
+      else next.add(paperId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        visibleIds.forEach((id) => next.delete(id));
+      } else {
+        visibleIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkMove = () => {
+    if (selectedIds.size === 0 || !bulkTargetFolderId) return;
+    onMovePapers(Array.from(selectedIds), bulkTargetFolderId);
+    setSelectedIds(new Set());
+  };
+
+  const handleBulkDelete = () => {
+    if (selectedIds.size === 0) return;
+    onDeletePapers(Array.from(selectedIds));
+  };
 
   const activePaper = useMemo(() => {
     const found = papers.find((p) => p.id === selectedPaperId);
@@ -341,6 +417,79 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <option value="added">Recent</option>
             </select>
           </div>
+
+          {visiblePapers.length > 0 && (
+            <div className="pt-0.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-600 dark:text-slate-400">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                    aria-label="Select all visible publications"
+                    className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 accent-blue-700 cursor-pointer"
+                  />
+                  <span>
+                    {selectedIds.size > 0
+                      ? `${selectedIds.size} selected`
+                      : `Select all (${visiblePapers.length})`}
+                  </span>
+                </label>
+                {selectedIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {selectedIds.size > 0 && (
+                <div
+                  role="toolbar"
+                  aria-label="Bulk actions for selected publications"
+                  className="flex items-center gap-1.5 p-2 rounded-md border border-blue-200 dark:border-blue-900 bg-blue-50/75 dark:bg-blue-950/40"
+                >
+                  <select
+                    value={bulkTargetFolderId}
+                    onChange={(e) => setBulkTargetFolderId(e.target.value)}
+                    aria-label="Target topic for selected publications"
+                    className="flex-1 min-w-0 px-2 py-1 text-[11.5px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 outline-none"
+                  >
+                    {folders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleBulkMove}
+                    disabled={!bulkTargetFolderId}
+                    title="Move selected publications to chosen topic"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <FolderInput className="w-3 h-3" />
+                    Move
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBulkDelete}
+                    title="Delete selected publications"
+                    aria-label={`Delete ${selectedIds.size} selected publications`}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Delete
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -357,6 +506,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           ) : (
             visiblePapers.map((paper) => {
               const isSelected = activePaper?.id === paper.id;
+              const isChecked = selectedIds.has(paper.id);
               const folder = folderMap.get(paper.folderId);
               return (
                 <div
@@ -369,9 +519,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   className={`group flex items-start gap-1.5 px-3 py-3 transition-colors ${
                     isSelected
                       ? 'bg-blue-50/75 dark:bg-blue-950/35'
+                      : isChecked
+                      ? 'bg-blue-50/40 dark:bg-blue-950/20'
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                   }`}
                 >
+                  <input
+                    type="checkbox"
+                    checked={isChecked}
+                    onChange={() => togglePaperSelection(paper.id)}
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label={`Select ${paper.title}`}
+                    className="w-3.5 h-3.5 mt-1 shrink-0 rounded border-slate-300 dark:border-slate-600 text-blue-700 accent-blue-700 cursor-pointer"
+                  />
                   <GripVertical
                     aria-hidden="true"
                     className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"

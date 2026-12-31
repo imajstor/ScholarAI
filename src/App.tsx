@@ -1348,9 +1348,118 @@ export default function App() {
         return p;
       })
     );
-    if (updated) syncPaperIfSignedIn(updated);
+    if (updated) {
+      syncPaperIfSignedIn(updated);
+      scheduleCompanionSync(updated, { metadata: true });
+    }
     const name = folders.find((f) => f.id === folderId)?.name || 'folder';
     showToast(`Moved paper to "${name}".`);
+  };
+
+  const handleMovePapers = (paperIds: string[], folderId: string) => {
+    const uniqueIds = new Set(paperIds);
+    if (uniqueIds.size === 0) return;
+    const movedPapers: Paper[] = [];
+    setPapers((prev) =>
+      prev.map((p) => {
+        if (uniqueIds.has(p.id) && p.folderId !== folderId) {
+          const updated = { ...p, folderId };
+          movedPapers.push(updated);
+          return updated;
+        }
+        return p;
+      })
+    );
+    const name = folders.find((f) => f.id === folderId)?.name || 'topic';
+    if (movedPapers.length === 0) {
+      showToast(`Selected publications are already in "${name}".`);
+      return;
+    }
+    if (authUser && !needsInitialUpload) {
+      scheduleDriveSave();
+      movedPapers.forEach((p) => scheduleCompanionSync(p, { metadata: true }));
+    }
+    showToast(
+      `Moved ${movedPapers.length} publication${movedPapers.length === 1 ? '' : 's'} to "${name}".`
+    );
+  };
+
+  const handleDeletePapers = (paperIds: string[]) => {
+    const uniqueIds = Array.from(new Set(paperIds));
+    if (uniqueIds.length === 0) return;
+    if (uniqueIds.length === 1) {
+      handleDeletePaper(uniqueIds[0]);
+      return;
+    }
+
+    const idSet = new Set(uniqueIds);
+    const targets = papers.filter((p) => idSet.has(p.id));
+    if (targets.length === 0) return;
+
+    const driveRefs: Array<DriveFileRef | DriveTextRef> = [];
+    for (const target of targets) {
+      const pdfDriveRef = target.localPdfId ? drivePdfFilesRef.current[target.localPdfId] : undefined;
+      const textDriveRef = driveTextFilesRef.current[target.id];
+      const metaDriveRef = driveMetadataFilesRef.current[target.id];
+      const summaryDriveRef = driveSummaryFilesRef.current[target.id];
+      const notesDriveRef = driveNotesFilesRef.current[target.id];
+      for (const ref of [pdfDriveRef, textDriveRef, metaDriveRef, summaryDriveRef, notesDriveRef]) {
+        if (ref) driveRefs.push(ref);
+      }
+    }
+
+    const performBulkDelete = () => {
+      for (const target of targets) {
+        if (target.localPdfId) {
+          deletePdfBlob(target.localPdfId);
+          delete drivePdfFilesRef.current[target.localPdfId];
+        }
+        void deletePdfText(target.id);
+        delete driveTextFilesRef.current[target.id];
+        delete driveMetadataFilesRef.current[target.id];
+        delete driveSummaryFilesRef.current[target.id];
+        delete driveNotesFilesRef.current[target.id];
+      }
+      refreshDriveAssetCounts();
+
+      const token = getAccessToken();
+      if (token) {
+        for (const ref of driveRefs) {
+          void deleteDriveFile(token, ref.driveFileId).catch((err) => handleDriveAuthFailure(err));
+        }
+      }
+
+      setPdfTexts((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of idSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setPapers((prev) => prev.filter((p) => !idSet.has(p.id)));
+      setEdges((prev) => prev.filter((e) => !idSet.has(e.source) && !idSet.has(e.target)));
+      if (authUser && !needsInitialUpload) {
+        scheduleDriveSave();
+      }
+      if (selectedPaperId && idSet.has(selectedPaperId)) setSelectedPaperId(null);
+      if (graphFocusPaperId && idSet.has(graphFocusPaperId)) setGraphFocusPaperId(null);
+      showToast(`Removed ${targets.length} publications from library.`);
+    };
+
+    setConfirmDialog({
+      title: `Delete ${targets.length} publications?`,
+      message:
+        driveRefs.length > 0
+          ? `Remove ${targets.length} selected publications from your library and permanently delete ${driveRefs.length} linked file${driveRefs.length === 1 ? '' : 's'} (PDF/text/metadata/summary/notes) from your Google Drive?`
+          : `Remove ${targets.length} selected publications from your library? This cannot be undone.`,
+      confirmLabel: `Delete ${targets.length} Papers`,
+      destructive: true,
+      onConfirm: performBulkDelete,
+    });
   };
 
   const handleDeletePaper = (paperId: string) => {
@@ -3017,7 +3126,9 @@ export default function App() {
               selectedPaperId={selectedPaperId}
               onSelectPaper={handleSelectPaper}
               onMovePaper={handleMovePaper}
+              onMovePapers={handleMovePapers}
               onDeletePaper={handleDeletePaper}
+              onDeletePapers={handleDeletePapers}
               onUpdateTags={handleUpdateTags}
               onUpdateNotes={handleUpdateNotes}
               onAttachPdf={handleAttachPdf}
