@@ -33,7 +33,6 @@ export interface RefreshCitedByState {
   currentTitle: string;
   updatedPapers: number;
   newLinks: number;
-  importedPapers: number;
   failed: number;
   error: string | null;
 }
@@ -81,8 +80,6 @@ interface SettingsModalProps {
   onReconnectDrive: () => void;
   batchState: BatchSummarizeState;
   citedByState: RefreshCitedByState;
-  importTopCiting: boolean;
-  onChangeImportTopCiting: (val: boolean) => void;
   includePdfsInBackup: boolean;
   onChangeIncludePdfsInBackup: (val: boolean) => void;
   zipProgress: string | null;
@@ -106,8 +103,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onReconnectDrive,
   batchState,
   citedByState,
-  importTopCiting,
-  onChangeImportTopCiting,
   includePdfsInBackup,
   onChangeIncludePdfsInBackup,
   zipProgress,
@@ -349,7 +344,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Refresh &ldquo;Cited by&rdquo; &amp; Citation Counts
                 </h3>
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-                  Rebuilds Cites / Cited by links across your library and updates citation counts from OpenAlex ({stats.doiOrOpenAlexPapers} paper{stats.doiOrOpenAlexPapers === 1 ? '' : 's'} with DOI or OpenAlex ID).
+                  Reads Cites &amp; Cited by lists and citation counts from OpenAlex ({stats.doiOrOpenAlexPapers} paper{stats.doiOrOpenAlexPapers === 1 ? '' : 's'} with DOI or OpenAlex ID). Links matches already in your library without auto-importing new papers.
                 </p>
               </div>
               {citedByState.running ? (
@@ -374,17 +369,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={importTopCiting}
-                disabled={citedByState.running}
-                onChange={(e) => onChangeImportTopCiting(e.target.checked)}
-                className="rounded border-slate-300 text-emerald-600"
-              />
-              <span>Also import up to 5 top citing papers per work from OpenAlex</span>
-            </label>
-
             {(citedByState.running || citedByState.total > 0) && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11.5px] font-mono text-slate-700 dark:text-slate-300 tabular-nums">
@@ -393,9 +377,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="truncate">
                       {citedByState.running
                         ? citedByState.currentTitle || 'Refreshing…'
-                        : `Done: ${citedByState.updatedPapers} updated, ${citedByState.newLinks} new links${
-                            citedByState.importedPapers ? `, ${citedByState.importedPapers} imported` : ''
-                          }${citedByState.failed ? `, ${citedByState.failed} failed` : ''}`}
+                        : `Done: ${citedByState.updatedPapers} updated, ${citedByState.newLinks} links matched${
+                            citedByState.failed ? `, ${citedByState.failed} failed` : ''
+                          }`}
                     </span>
                   </span>
                   <span className="shrink-0">

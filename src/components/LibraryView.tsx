@@ -60,7 +60,10 @@ interface LibraryViewProps {
     doi?: string,
     parentPaperId?: string,
     targetFolderId?: string,
-    openInReader?: boolean
+    openInReader?: boolean,
+    direction?: 'cites' | 'citedBy',
+    venue?: string,
+    openAlexId?: string
   ) => void;
   onFetchFromDoi: (paper: Paper) => Promise<void>;
   onFetchAbstractFromDoi: (paper: Paper, customDoi?: string) => Promise<boolean>;
@@ -306,35 +309,75 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return { cites, citedBy };
   }, [activePaper, edges, papers]);
 
-  const findExistingRefPaper = (title: string, doi?: string): Paper | undefined => {
+  const findExistingRefPaper = (title: string, doi?: string, openAlexId?: string): Paper | undefined => {
     const norm = normalizeDoi(doi);
+    const cleanOa = openAlexId ? openAlexId.replace('https://openalex.org/', '').trim() : '';
     const titleLower = title.toLowerCase().trim();
     return papers.find(
-      (p) => (norm && normalizeDoi(p.doi) === norm) || p.title.toLowerCase().trim() === titleLower
+      (p) =>
+        (cleanOa && p.openAlexId?.replace('https://openalex.org/', '') === cleanOa) ||
+        (norm && normalizeDoi(p.doi) === norm) ||
+        p.title.toLowerCase().trim() === titleLower
     );
   };
 
   const unlinkedCites = useMemo(() => {
-    if (!activePaper?.summary?.extractedCitations?.length) return [];
+    const combined = [
+      ...(activePaper?.citedRefs || []),
+      ...(activePaper?.summary?.extractedCitations || []),
+    ];
+    if (combined.length === 0) return [];
     const linkedKeys = new Set<string>();
     for (const p of connectedRefs.cites) {
+      const oa = p.openAlexId?.replace('https://openalex.org/', '');
+      if (oa) linkedKeys.add(`oa:${oa}`);
       const nd = normalizeDoi(p.doi);
       if (nd) linkedKeys.add(`doi:${nd}`);
       linkedKeys.add(`title:${p.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`);
     }
     const seen = new Set<string>();
-    return activePaper.summary.extractedCitations.filter((ref) => {
+    return combined.filter((ref) => {
+      const oa = ref.openAlexId?.replace('https://openalex.org/', '');
       const nd = normalizeDoi(ref.doi);
       const tKey = `title:${ref.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      if (oa && (linkedKeys.has(`oa:${oa}`) || seen.has(`oa:${oa}`))) return false;
       if (nd && (linkedKeys.has(`doi:${nd}`) || seen.has(`doi:${nd}`))) return false;
       if (linkedKeys.has(tKey) || seen.has(tKey)) return false;
+      if (oa) seen.add(`oa:${oa}`);
       if (nd) seen.add(`doi:${nd}`);
       seen.add(tKey);
       return true;
     });
   }, [activePaper, connectedRefs.cites]);
 
+  const unlinkedCitedBy = useMemo(() => {
+    const list = activePaper?.citingRefs || [];
+    if (list.length === 0) return [];
+    const linkedKeys = new Set<string>();
+    for (const p of connectedRefs.citedBy) {
+      const oa = p.openAlexId?.replace('https://openalex.org/', '');
+      if (oa) linkedKeys.add(`oa:${oa}`);
+      const nd = normalizeDoi(p.doi);
+      if (nd) linkedKeys.add(`doi:${nd}`);
+      linkedKeys.add(`title:${p.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`);
+    }
+    const seen = new Set<string>();
+    return list.filter((ref) => {
+      const oa = ref.openAlexId?.replace('https://openalex.org/', '');
+      const nd = normalizeDoi(ref.doi);
+      const tKey = `title:${ref.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      if (oa && (linkedKeys.has(`oa:${oa}`) || seen.has(`oa:${oa}`))) return false;
+      if (nd && (linkedKeys.has(`doi:${nd}`) || seen.has(`doi:${nd}`))) return false;
+      if (linkedKeys.has(tKey) || seen.has(tKey)) return false;
+      if (oa) seen.add(`oa:${oa}`);
+      if (nd) seen.add(`doi:${nd}`);
+      seen.add(tKey);
+      return true;
+    });
+  }, [activePaper, connectedRefs.citedBy]);
+
   const totalCitesCount = connectedRefs.cites.length + unlinkedCites.length;
+  const totalCitedByCount = connectedRefs.citedBy.length + unlinkedCitedBy.length;
 
   const currentFolderName = selectedTag
     ? `Tag: ${selectedTag}`
@@ -1508,16 +1551,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <GitBranch className="w-3.5 h-3.5" />
                   References
                   <span className="font-mono font-normal tabular-nums text-slate-400 dark:text-slate-500">
-                    ({totalCitesCount + connectedRefs.citedBy.length})
+                    ({totalCitesCount + totalCitedByCount})
                   </span>
                 </h2>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {(activePaper.doi || activePaper.openAlexId) && (
+                    <button
+                      type="button"
+                      disabled={fetchingDoiId === activePaper.id}
+                      onClick={() => void onFetchFromDoi(activePaper)}
+                      title="Read Cites and Cited by works from OpenAlex / Crossref without auto-importing"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${fetchingDoiId === activePaper.id ? 'animate-spin' : ''}`} />
+                      {fetchingDoiId === activePaper.id ? 'Reading…' : 'Read Cites & Cited by'}
+                    </button>
+                  )}
                   {(activePaper.localPdfId || activePaper.pdfUrl) && (
                     <button
                       type="button"
                       disabled={extractingRefsId === activePaper.id}
                       onClick={() => void onExtractRefsFromPdf(activePaper)}
-                      title="Extract references from the attached or open-access PDF"
+                      title="Extract references from the attached or open-access PDF into Cites"
                       className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
                       {extractingRefsId === activePaper.id ? (
@@ -1532,7 +1587,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     type="button"
                     disabled={extractingRefsId === activePaper.id}
                     onClick={() => refPdfInputRef.current?.click()}
-                    title="Upload a PDF file to extract its References / Bibliography"
+                    title="Upload a PDF file to extract its References / Bibliography into Cites"
                     className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 transition-colors whitespace-nowrap"
                   >
                     <Upload className="w-3 h-3" />
@@ -1541,15 +1596,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Click any reference to open · Drag onto a folder to organize · Use Add to import references into your library
+                References are read without auto-importing new papers · Click <strong>Add</strong> only for works you want in your library
               </p>
 
-              {totalCitesCount === 0 && connectedRefs.citedBy.length === 0 ? (
+              {totalCitesCount === 0 && totalCitedByCount === 0 ? (
                 <div className="p-4 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    No linked or extracted references yet for this paper.
+                    No Cites or Cited by entries loaded yet for this paper.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
+                    {(activePaper.doi || activePaper.openAlexId) && (
+                      <button
+                        type="button"
+                        disabled={fetchingDoiId === activePaper.id}
+                        onClick={() => void onFetchFromDoi(activePaper)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${fetchingDoiId === activePaper.id ? 'animate-spin' : ''}`} />
+                        Read Cites &amp; Cited by
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={extractingRefsId === activePaper.id}
@@ -1631,7 +1697,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         })}
 
                         {unlinkedCites.map((ref, idx) => {
-                          const existing = findExistingRefPaper(ref.title, ref.doi);
+                          const existing = findExistingRefPaper(ref.title, ref.doi, ref.openAlexId);
+                          const extUrl = ref.doi
+                            ? `https://doi.org/${normalizeDoi(ref.doi) || ref.doi}`
+                            : buildGoogleScholarUrl({
+                                title: ref.title,
+                                authors: ref.authors.map((name) => ({ name })),
+                                year: ref.year || 0,
+                              } as Paper);
                           const dragPayload = JSON.stringify({
                             title: ref.title,
                             authors: ref.authors,
@@ -1641,7 +1714,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           });
                           return (
                             <li
-                              key={`${activePaper.id}-ext-${idx}-${ref.doi || ref.title.slice(0, 16)}`}
+                              key={`${activePaper.id}-ext-${idx}-${ref.openAlexId || ref.doi || ref.title.slice(0, 16)}`}
                               draggable
                               onDragStart={(e) => {
                                 if (existing) {
@@ -1657,34 +1730,40 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                   aria-hidden="true"
                                   className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0 cursor-grab group-hover:text-slate-500"
                                 />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (existing) {
-                                      onSelectPaper(existing.id);
-                                    } else {
-                                      onAddExtractedRef(
-                                        ref.title,
-                                        ref.authors,
-                                        ref.year,
-                                        ref.doi,
-                                        activePaper.id,
-                                        undefined,
-                                        true
-                                      );
-                                    }
-                                  }}
-                                  className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
-                                >
-                                  <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
-                                    {ref.title}
-                                  </p>
-                                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                    {ref.authors.join(', ')}
-                                    {ref.year ? ` · ${ref.year}` : ''}
-                                    {ref.doi ? <span className="font-mono ml-1.5">DOI: {ref.doi}</span> : ''}
-                                  </p>
-                                </button>
+                                {existing ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectPaper(existing.id)}
+                                    className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                  >
+                                    <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                      {ref.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                      {ref.authors.join(', ')}
+                                      {ref.year ? ` · ${ref.year}` : ''}
+                                      {ref.venue ? ` · ${ref.venue}` : ''}
+                                      {ref.doi ? <span className="font-mono ml-1.5">DOI: {ref.doi}</span> : ''}
+                                    </p>
+                                  </button>
+                                ) : (
+                                  <a
+                                    href={extUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                  >
+                                    <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                      {ref.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                      {ref.authors.join(', ')}
+                                      {ref.year ? ` · ${ref.year}` : ''}
+                                      {ref.venue ? ` · ${ref.venue}` : ''}
+                                      {ref.doi ? <span className="font-mono ml-1.5">DOI: {ref.doi}</span> : ''}
+                                    </p>
+                                  </a>
+                                )}
                               </div>
                               <button
                                 type="button"
@@ -1697,7 +1776,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                       ref.authors,
                                       ref.year,
                                       ref.doi,
-                                      activePaper.id
+                                      activePaper.id,
+                                      undefined,
+                                      false,
+                                      'cites',
+                                      ref.venue,
+                                      ref.openAlexId
                                     );
                                   }
                                 }}
@@ -1726,11 +1810,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   {/* Cited By Section */}
                   <div className="p-4 space-y-2">
                     <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Cited by ({connectedRefs.citedBy.length})
+                      Cited by ({totalCitedByCount})
                     </h3>
-                    {connectedRefs.citedBy.length === 0 ? (
+                    {totalCitedByCount === 0 ? (
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        No citing papers linked in your library yet.
+                        No citing papers read yet. Click <strong>Read Cites &amp; Cited by</strong> to fetch from OpenAlex.
                       </p>
                     ) : (
                       <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -1777,6 +1861,99 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
                               >
                                 Open
+                              </button>
+                            </li>
+                          );
+                        })}
+
+                        {unlinkedCitedBy.map((ref, idx) => {
+                          const existing = findExistingRefPaper(ref.title, ref.doi, ref.openAlexId);
+                          const extUrl = ref.doi
+                            ? `https://doi.org/${normalizeDoi(ref.doi) || ref.doi}`
+                            : buildGoogleScholarUrl({
+                                title: ref.title,
+                                authors: ref.authors.map((name) => ({ name })),
+                                year: ref.year || 0,
+                              } as Paper);
+                          return (
+                            <li
+                              key={`${activePaper.id}-cby-${idx}-${ref.openAlexId || ref.doi || ref.title.slice(0, 16)}`}
+                              className="group py-2 flex items-start justify-between gap-2 rounded px-1 -mx-1 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                            >
+                              <div className="flex items-start gap-2 min-w-0 flex-1">
+                                <ExternalLink
+                                  aria-hidden="true"
+                                  className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mt-1 shrink-0"
+                                />
+                                {existing ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectPaper(existing.id)}
+                                    className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                  >
+                                    <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                      {ref.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                      {ref.authors.join(', ')}
+                                      {ref.year ? ` · ${ref.year}` : ''}
+                                      {ref.venue ? ` · ${ref.venue}` : ''}
+                                      {ref.doi ? <span className="font-mono ml-1.5">DOI: {ref.doi}</span> : ''}
+                                    </p>
+                                  </button>
+                                ) : (
+                                  <a
+                                    href={extUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded"
+                                  >
+                                    <p className="font-scholar-serif text-[13.5px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                                      {ref.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                      {ref.authors.join(', ')}
+                                      {ref.year ? ` · ${ref.year}` : ''}
+                                      {ref.venue ? ` · ${ref.venue}` : ''}
+                                      {ref.doi ? <span className="font-mono ml-1.5">DOI: {ref.doi}</span> : ''}
+                                    </p>
+                                  </a>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (existing) {
+                                    onSelectPaper(existing.id);
+                                  } else {
+                                    onAddExtractedRef(
+                                      ref.title,
+                                      ref.authors,
+                                      ref.year,
+                                      ref.doi,
+                                      activePaper.id,
+                                      undefined,
+                                      false,
+                                      'citedBy',
+                                      ref.venue,
+                                      ref.openAlexId
+                                    );
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] font-medium border whitespace-nowrap shrink-0 transition-colors ${
+                                  existing
+                                    ? 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400'
+                                    : 'border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+                                }`}
+                              >
+                                {existing ? (
+                                  'Open'
+                                ) : (
+                                  <>
+                                    <Plus className="w-3 h-3" />
+                                    Add
+                                  </>
+                                )}
                               </button>
                             </li>
                           );

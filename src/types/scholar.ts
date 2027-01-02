@@ -101,6 +101,8 @@ export interface Paper {
   tags: string[];
   concepts?: string[];
   referencedWorks?: string[];
+  citedRefs?: ExtractedReference[];
+  citingRefs?: ExtractedReference[];
   summary?: AISummary;
   addedAt: string;
   updatedAt?: string;

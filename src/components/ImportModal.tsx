@@ -405,7 +405,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     className="rounded border-slate-300 text-blue-600"
                   />
                   <span>
-                    Also import &amp; link <strong className="font-mono tabular-nums">{doiPreview.references.length}</strong> referenced works
+                    Save <strong className="font-mono tabular-nums">{doiPreview.references.length}</strong> referenced works under <strong>Cites</strong> (no new papers auto-imported)
                   </span>
                 </label>
 

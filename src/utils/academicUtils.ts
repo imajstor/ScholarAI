@@ -1,6 +1,7 @@
 import type {
   Author,
   BibliographyStyle,
+  ExtractedReference,
   GraphEdge,
   NotesReportSummary,
   Paper,
@@ -1639,5 +1640,94 @@ export function hasPdfMagicHeader(bytes: Uint8Array): boolean {
 export function isLikelyValidPdfBytes(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 100 && hasPdfMagicHeader(bytes);
 }
+
+/**
+ * Converts a paper or search candidate into a lightweight reference entry
+ * suitable for storing under Cites / Cited by without importing it into the library.
+ */
+export function candidateToExtractedReference(
+  item: Pick<Paper, 'title' | 'authors' | 'year' | 'doi' | 'venue' | 'openAlexId'>
+): ExtractedReference {
+  const cleanOa = item.openAlexId ? item.openAlexId.replace('https://openalex.org/', '') : undefined;
+  return {
+    title: item.title.replace(/\s+/g, ' ').trim(),
+    authors: (item.authors || []).map((a) => a.name).filter(Boolean).slice(0, 12),
+    year: item.year || undefined,
+    doi: normalizeDoi(item.doi),
+    venue: item.venue || undefined,
+    openAlexId: cleanOa || undefined,
+  };
+}
+
+/**
+ * Deduplicates and merges reference entries by DOI, OpenAlex ID, or normalized title,
+ * enriching missing metadata fields when a richer entry arrives.
+ */
+export function mergeExtractedReferences(
+  existing: ExtractedReference[] = [],
+  incoming: ExtractedReference[] = [],
+  maxItems = 150
+): ExtractedReference[] {
+  const result: ExtractedReference[] = [];
+  const byKey = new Map<string, number>();
+
+  const getKeys = (ref: ExtractedReference): string[] => {
+    const keys: string[] = [];
+    const nd = normalizeDoi(ref.doi);
+    if (nd) keys.push(`doi:${nd}`);
+    const oa = ref.openAlexId ? ref.openAlexId.replace('https://openalex.org/', '').trim() : '';
+    if (oa) keys.push(`oa:${oa}`);
+    const tKey = (ref.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (tKey) keys.push(`title:${tKey}`);
+    return keys;
+  };
+
+  const upsert = (raw: ExtractedReference) => {
+    const title = (raw.title || '').replace(/\s+/g, ' ').trim();
+    if (title.length < 2) return;
+    const cleanRef: ExtractedReference = {
+      title,
+      authors: Array.isArray(raw.authors) ? raw.authors.map((a) => String(a || '').trim()).filter(Boolean) : [],
+      year: raw.year && Number.isFinite(raw.year) ? raw.year : undefined,
+      doi: normalizeDoi(raw.doi),
+      venue: raw.venue?.trim() || undefined,
+      openAlexId: raw.openAlexId ? raw.openAlexId.replace('https://openalex.org/', '').trim() || undefined : undefined,
+    };
+    const keys = getKeys(cleanRef);
+    let existingIdx: number | undefined;
+    for (const k of keys) {
+      if (byKey.has(k)) {
+        existingIdx = byKey.get(k);
+        break;
+      }
+    }
+    if (existingIdx !== undefined) {
+      const prev = result[existingIdx];
+      const merged: ExtractedReference = {
+        title: prev.title || cleanRef.title,
+        authors: prev.authors.length >= cleanRef.authors.length ? prev.authors : cleanRef.authors,
+        year: prev.year || cleanRef.year,
+        doi: prev.doi || cleanRef.doi,
+        venue: prev.venue || cleanRef.venue,
+        openAlexId: prev.openAlexId || cleanRef.openAlexId,
+      };
+      result[existingIdx] = merged;
+      for (const k of [...getKeys(merged), ...keys]) {
+        byKey.set(k, existingIdx);
+      }
+    } else if (result.length < maxItems) {
+      const idx = result.length;
+      result.push(cleanRef);
+      for (const k of keys) {
+        byKey.set(k, idx);
+      }
+    }
+  };
+
+  existing.forEach(upsert);
+  incoming.forEach(upsert);
+  return result;
+}
+
 
 

@@ -377,13 +377,16 @@ export async function runAcademicSearch(
   const results = await Promise.all(tasks);
   const flat = results.flat();
 
-  // Deduplicate by normalized DOI or lowercase title
+  // Deduplicate by unique id, normalized DOI, or lowercase title
+  const seenIds = new Set<string>();
   const seen = new Set<string>();
   const deduped: SearchCandidate[] = [];
   for (const item of flat) {
+    if (seenIds.has(item.id)) continue;
     const key = normalizeDoi(item.doi) || item.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (key && seen.has(key)) continue;
+    seenIds.add(item.id);
+    if (key) seen.add(key);
     deduped.push(item);
   }
 
@@ -422,7 +425,7 @@ export async function fetchOpenAlexReferences(
   const filter = refIds.join('|');
   const batchUrl = `https://api.openalex.org/works?filter=openalex:${encodeURIComponent(
     filter
-  )}&per-page=${Math.min(maxCount, 20)}`;
+  )}&per-page=${Math.min(maxCount, 50)}`;
   const batchRes = await fetch(batchUrl, { signal });
   if (!batchRes.ok) {
     throw new Error(`OpenAlex batch references returned HTTP ${batchRes.status}`);

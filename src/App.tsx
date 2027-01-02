@@ -24,6 +24,7 @@ import type {
   BibliographyStyle,
   CrawlConfig,
   CrawlProgress,
+  ExtractedReference,
   GraphEdge,
   Paper,
   SearchSource,
@@ -64,11 +65,12 @@ import {
   type DoiEnrichmentResult,
 } from './services/apiClient';
 import {
+  candidateToExtractedReference,
   categorizePaperFallback,
   dedupeById,
   formatPdfFilename,
+  mergeExtractedReferences,
   normalizeDoi,
-  stableShortHash,
 } from './utils/academicUtils';
 import {
   clearAccessToken,
@@ -158,7 +160,6 @@ const INITIAL_CITED_BY_STATE: RefreshCitedByState = {
   currentTitle: '',
   updatedPapers: 0,
   newLinks: 0,
-  importedPapers: 0,
   failed: 0,
   error: null,
 };
@@ -186,7 +187,6 @@ export default function App() {
   const [includePdfsInBackup, setIncludePdfsInBackup] = useState(true);
   const [batchState, setBatchState] = useState<BatchSummarizeState>(INITIAL_BATCH_STATE);
   const [citedByState, setCitedByState] = useState<RefreshCitedByState>(INITIAL_CITED_BY_STATE);
-  const [importTopCiting, setImportTopCiting] = useState(false);
   const [crawlSeedId, setCrawlSeedId] = useState<string | null>(null);
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgress>(INITIAL_CRAWL_PROGRESS);
   const [viewerPaper, setViewerPaper] = useState<Paper | null>(null);
@@ -270,6 +270,9 @@ export default function App() {
   const crawlAbortRef = useRef<AbortController | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
   const citedByAbortRef = useRef<AbortController | null>(null);
+  const fetchDoiRef = useRef<
+    ((paper: Paper, options?: { silent?: boolean; onlyCitedBy?: boolean }) => Promise<void>) | null
+  >(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((message: string, kind: 'info' | 'error' = 'info') => {
@@ -1232,13 +1235,20 @@ export default function App() {
         crawlDepth: 0,
         isNew: true,
       };
-      setPapers((prev) => [newPaper, ...prev]);
+      if (latestStateRef.current.papers.some((p) => p.id === newPaper.id)) {
+        showToast('Paper is already in your library.', 'info');
+        return;
+      }
+      setPapers((prev) => dedupeById([newPaper, ...prev]));
       syncPaperIfSignedIn(newPaper);
       setGraphFocusPaperId((prev) => prev || newPaper.id);
       const folderName = folders.find((f) => f.id === cat.folderId)?.name || 'Library';
       showToast(`Added to "${folderName}" (${cat.via}).`);
       if (newPaper.pdfUrl && !newPaper.localPdfId) {
         void autoAttachAndIndexPdf(newPaper);
+      }
+      if (normalizeDoi(newPaper.doi)) {
+        void fetchDoiRef.current?.(newPaper, { silent: true });
       }
     },
     [autoAttachAndIndexPdf, folders, resolveCategory, showToast, syncPaperIfSignedIn]
@@ -1778,7 +1788,6 @@ export default function App() {
     currentPapers.forEach(registerPaper);
 
     const newEdges: GraphEdge[] = [];
-    const newPapers: Paper[] = [];
 
     const addCitationEdge = (sourceId: string, targetId: string): boolean => {
       if (!sourceId || !targetId || sourceId === targetId) return false;
@@ -1804,11 +1813,25 @@ export default function App() {
         const match = byOpenAlex.get(cleanRef);
         if (match) addCitationEdge(p.id, match.id);
       }
-      for (const ext of p.summary?.extractedCitations || []) {
+      for (const ext of [...(p.citedRefs || []), ...(p.summary?.extractedCitations || [])]) {
         const nd = normalizeDoi(ext.doi);
+        const oa = ext.openAlexId?.replace('https://openalex.org/', '');
         const tKey = ext.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const match = (nd ? byDoi.get(nd) : undefined) || (tKey ? byTitle.get(tKey) : undefined);
+        const match =
+          (oa ? byOpenAlex.get(oa) : undefined) ||
+          (nd ? byDoi.get(nd) : undefined) ||
+          (tKey ? byTitle.get(tKey) : undefined);
         if (match) addCitationEdge(p.id, match.id);
+      }
+      for (const ext of p.citingRefs || []) {
+        const nd = normalizeDoi(ext.doi);
+        const oa = ext.openAlexId?.replace('https://openalex.org/', '');
+        const tKey = ext.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const match =
+          (oa ? byOpenAlex.get(oa) : undefined) ||
+          (nd ? byDoi.get(nd) : undefined) ||
+          (tKey ? byTitle.get(tKey) : undefined);
+        if (match) addCitationEdge(match.id, p.id);
       }
     }
 
@@ -1820,7 +1843,6 @@ export default function App() {
       currentTitle: targets[0]?.title || 'Rebuilding library links…',
       updatedPapers: 0,
       newLinks: newEdges.length,
-      importedPapers: 0,
       failed: 0,
       error: null,
     });
@@ -1830,7 +1852,7 @@ export default function App() {
     let stopError: string | null = null;
     const updatedPaperMap = new Map<string, Paper>();
 
-    // Step 2: Query OpenAlex for fresh citation counts and citing works
+    // Step 2: Query OpenAlex for fresh citation counts, Cites, and Cited by metadata (no auto-import)
     for (let i = 0; i < targets.length; i++) {
       if (abortController.signal.aborted) break;
       const target = targets[i];
@@ -1841,22 +1863,46 @@ export default function App() {
       }));
 
       try {
-        const result = await refreshCitedByForPaper(
-          target,
-          importTopCiting ? 25 : 30,
-          abortController.signal
-        );
-        if (result) {
-          const nextCitationCount = Math.max(target.citationCount, result.citationCount);
-          const mergedRefs =
-            result.referencedWorks.length >= (target.referencedWorks?.length || 0)
+        const [citedByRes, refsRes] = await Promise.allSettled([
+          refreshCitedByForPaper(target, 30, abortController.signal),
+          fetchOpenAlexReferences(target, 30, abortController.signal),
+        ]);
+        const result = citedByRes.status === 'fulfilled' ? citedByRes.value : null;
+        const outgoingCandidates = refsRes.status === 'fulfilled' ? refsRes.value : [];
+
+        if (citedByRes.status === 'rejected' && refsRes.status === 'rejected') {
+          throw citedByRes.reason;
+        }
+
+        if (result || outgoingCandidates.length > 0) {
+          const nextCitationCount = result
+            ? Math.max(target.citationCount, result.citationCount)
+            : target.citationCount;
+          const mergedRefIds =
+            result && result.referencedWorks.length >= (target.referencedWorks?.length || 0)
               ? result.referencedWorks
               : target.referencedWorks;
+          const mergedCitingRefs = result
+            ? mergeExtractedReferences(
+                target.citingRefs,
+                result.citingWorks.map(candidateToExtractedReference)
+              )
+            : target.citingRefs;
+          const mergedCitedRefs =
+            outgoingCandidates.length > 0
+              ? mergeExtractedReferences(
+                  target.citedRefs,
+                  outgoingCandidates.map(candidateToExtractedReference)
+                )
+              : target.citedRefs;
+
           const updatedTarget: Paper = {
             ...target,
-            openAlexId: target.openAlexId || result.openAlexId,
+            openAlexId: target.openAlexId || result?.openAlexId,
             citationCount: nextCitationCount,
-            referencedWorks: mergedRefs,
+            referencedWorks: mergedRefIds,
+            citedRefs: mergedCitedRefs,
+            citingRefs: mergedCitingRefs,
             updatedAt: new Date().toISOString(),
           };
           updatedPaperMap.set(target.id, updatedTarget);
@@ -1864,15 +1910,22 @@ export default function App() {
           syncPaperIfSignedIn(updatedTarget);
           updatedPapersCount++;
 
-          // Check outgoing referencedWorks against library
-          for (const rawRefId of mergedRefs || []) {
+          // Link ONLY papers already in the library
+          for (const rawRefId of mergedRefIds || []) {
             const match = byOpenAlex.get(rawRefId.replace('https://openalex.org/', ''));
             if (match) addCitationEdge(target.id, match.id);
           }
-
-          // Match & optionally import citing works (Cited by)
-          let importedForThis = 0;
-          for (const citing of result.citingWorks) {
+          for (const outRef of outgoingCandidates) {
+            const cleanOa = outRef.openAlexId?.replace('https://openalex.org/', '');
+            const nd = normalizeDoi(outRef.doi);
+            const tKey = outRef.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const existing =
+              (cleanOa ? byOpenAlex.get(cleanOa) : undefined) ||
+              (nd ? byDoi.get(nd) : undefined) ||
+              (tKey ? byTitle.get(tKey) : undefined);
+            if (existing) addCitationEdge(target.id, existing.id);
+          }
+          for (const citing of result?.citingWorks || []) {
             const cleanOa = citing.openAlexId?.replace('https://openalex.org/', '');
             const nd = normalizeDoi(citing.doi);
             const tKey = citing.title.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1880,22 +1933,7 @@ export default function App() {
               (cleanOa ? byOpenAlex.get(cleanOa) : undefined) ||
               (nd ? byDoi.get(nd) : undefined) ||
               (tKey ? byTitle.get(tKey) : undefined);
-            if (existing) {
-              addCitationEdge(existing.id, target.id);
-            } else if (importTopCiting && importedForThis < 5) {
-              const newPaper: Paper = {
-                ...citing,
-                folderId: target.folderId || folders[0]?.id || 'folder-inbox',
-                addedAt: new Date().toISOString(),
-                crawlDepth: (target.crawlDepth || 0) + 1,
-                isNew: true,
-              };
-              newPapers.push(newPaper);
-              registerPaper(newPaper);
-              syncPaperIfSignedIn(newPaper);
-              addCitationEdge(newPaper.id, target.id);
-              importedForThis++;
-            }
+            if (existing) addCitationEdge(existing.id, target.id);
           }
         }
       } catch (err: unknown) {
@@ -1913,7 +1951,6 @@ export default function App() {
         processed: i + 1,
         updatedPapers: updatedPapersCount,
         newLinks: newEdges.length,
-        importedPapers: newPapers.length,
         failed: failedCount,
         error: stopError,
       }));
@@ -1923,13 +1960,8 @@ export default function App() {
       }
     }
 
-    if (updatedPaperMap.size > 0 || newPapers.length > 0) {
-      setPapers((prev) =>
-        dedupeById([
-          ...prev.map((p) => updatedPaperMap.get(p.id) || p),
-          ...newPapers,
-        ])
-      );
+    if (updatedPaperMap.size > 0) {
+      setPapers((prev) => prev.map((p) => updatedPaperMap.get(p.id) || p));
     }
     if (newEdges.length > 0) {
       setEdges((prev) => dedupeById([...prev, ...newEdges]));
@@ -1942,7 +1974,6 @@ export default function App() {
       currentTitle: '',
       updatedPapers: updatedPapersCount,
       newLinks: newEdges.length,
-      importedPapers: newPapers.length,
       failed: failedCount,
       error: stopError,
     }));
@@ -1951,13 +1982,11 @@ export default function App() {
       showToast(stopError, 'error');
     } else if (abortController.signal.aborted) {
       showToast(
-        `Cited by refresh stopped (${updatedPapersCount} updated, ${newEdges.length} new links).`
+        `Cited by refresh stopped (${updatedPapersCount} updated, ${newEdges.length} links matched).`
       );
     } else {
       showToast(
-        `Cited by refreshed: ${updatedPapersCount} updated, ${newEdges.length} new links${
-          newPapers.length ? `, ${newPapers.length} citing papers imported` : ''
-        }.`
+        `Cites & Cited by refreshed for ${updatedPapersCount} papers (${newEdges.length} library links matched).`
       );
     }
   };
@@ -2028,7 +2057,7 @@ export default function App() {
       addedAt: now,
       isNew: true,
     }));
-    setPapers((prev) => [...created, ...prev]);
+    setPapers((prev) => dedupeById([...created, ...prev]));
     created.forEach((p) => {
       syncPaperIfSignedIn(p);
       if (p.pdfUrl && !p.localPdfId) void autoAttachAndIndexPdf(p);
@@ -2039,6 +2068,14 @@ export default function App() {
     }
     setActiveTab('library');
     showToast(`Imported ${created.length} publication${created.length === 1 ? '' : 's'} from BibTeX.`);
+    const withDoi = created.filter((p) => Boolean(normalizeDoi(p.doi)));
+    if (withDoi.length > 0) {
+      void (async () => {
+        for (const p of withDoi) {
+          await fetchDoiRef.current?.(p, { silent: true });
+        }
+      })();
+    }
   };
 
   const handleImportPdfPaper = async (
@@ -2061,7 +2098,7 @@ export default function App() {
       addedAt: new Date().toISOString(),
       isNew: true,
     };
-    setPapers((prev) => [created, ...prev]);
+    setPapers((prev) => dedupeById([created, ...prev]));
     setSelectedPaperId(created.id);
     setGraphFocusPaperId((prev) => prev || created.id);
     syncPaperIfSignedIn(created);
@@ -2074,74 +2111,64 @@ export default function App() {
     }
     setActiveTab('library');
     showToast(`Added "${pdfName}" to library.`);
+    if (normalizeDoi(created.doi)) {
+      void fetchDoiRef.current?.(created, { silent: true });
+    }
   };
 
-  const mergeReferencesForPaper = useCallback(
+  const linkExistingReferencesForPaper = useCallback(
     (
       parentPaper: Paper,
-      refCandidates: Omit<Paper, 'folderId' | 'addedAt'>[],
-      currentList: Paper[]
-    ) => {
+      refEntries: ExtractedReference[],
+      currentList: Paper[],
+      direction: 'cites' | 'citedBy' = 'cites'
+    ): GraphEdge[] => {
+      const oaToId = new Map<string, string>();
       const doiToId = new Map<string, string>();
       const titleToId = new Map<string, string>();
-      const usedIds = new Set<string>();
       for (const p of currentList) {
-        usedIds.add(p.id);
+        if (p.openAlexId) oaToId.set(p.openAlexId.replace('https://openalex.org/', ''), p.id);
         const d = normalizeDoi(p.doi);
         if (d) doiToId.set(d, p.id);
-        titleToId.set(p.title.toLowerCase().replace(/[^a-z0-9]/g, ''), p.id);
+        const tKey = p.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (tKey) titleToId.set(tKey, p.id);
       }
 
-      const existingEdgeKeys = new Set(edges.map((e) => `${e.source}->${e.target}`));
-      const newPapersBatch: Paper[] = [];
+      const existingEdgeKeys = new Set(
+        latestStateRef.current.edges.map((e) => `${e.source}->${e.target}`)
+      );
       const newEdgesBatch: GraphEdge[] = [];
 
-      for (const candidate of refCandidates) {
-        const normDoi = normalizeDoi(candidate.doi);
-        const titleKey = candidate.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-        let targetId = (normDoi && doiToId.get(normDoi)) || titleToId.get(titleKey);
+      for (const ref of refEntries) {
+        const cleanOa = ref.openAlexId?.replace('https://openalex.org/', '');
+        const normDoi = normalizeDoi(ref.doi);
+        const titleKey = ref.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const matchId =
+          (cleanOa && oaToId.get(cleanOa)) ||
+          (normDoi && doiToId.get(normDoi)) ||
+          (titleKey && titleToId.get(titleKey));
 
-        if (!targetId) {
-          const cat = categorizePaperFallback(candidate, folders);
-          targetId = candidate.id;
-          let suffix = 1;
-          while (usedIds.has(targetId)) {
-            targetId = `${candidate.id}_${suffix++}`;
-          }
-          usedIds.add(targetId);
-          const refPaper: Paper = {
-            ...candidate,
-            id: targetId,
-            folderId: cat.folderId,
-            tags: Array.from(new Set([...candidate.tags, ...cat.suggestedTags])).slice(0, 5),
-            addedAt: new Date().toISOString(),
-            crawlDepth: (parentPaper.crawlDepth || 0) + 1,
-            isNew: true,
-          };
-          if (normDoi) doiToId.set(normDoi, targetId);
-          titleToId.set(titleKey, targetId);
-          newPapersBatch.push(refPaper);
-        }
+        if (!matchId || matchId === parentPaper.id) continue;
 
-        if (targetId && targetId !== parentPaper.id) {
-          const edgeKey = `${parentPaper.id}->${targetId}`;
-          if (!existingEdgeKeys.has(edgeKey)) {
-            existingEdgeKeys.add(edgeKey);
-            newEdgesBatch.push({
-              id: `cit-${parentPaper.id}-${targetId}`,
-              source: parentPaper.id,
-              target: targetId,
-              type: 'citation',
-              weight: 1,
-              label: 'cites',
-            });
-          }
+        const sourceId = direction === 'cites' ? parentPaper.id : matchId;
+        const targetId = direction === 'cites' ? matchId : parentPaper.id;
+        const edgeKey = `${sourceId}->${targetId}`;
+        if (!existingEdgeKeys.has(edgeKey)) {
+          existingEdgeKeys.add(edgeKey);
+          newEdgesBatch.push({
+            id: `cit-${sourceId}-${targetId}`,
+            source: sourceId,
+            target: targetId,
+            type: 'citation',
+            weight: 1,
+            label: 'cites',
+          });
         }
       }
 
-      return { newPapersBatch, newEdgesBatch };
+      return newEdgesBatch;
     },
-    [edges, folders]
+    []
   );
 
   const handleImportFromDoi = (
@@ -2152,6 +2179,9 @@ export default function App() {
     const norm = normalizeDoi(result.doi);
     const existing = papers.find((p) => norm && normalizeDoi(p.doi) === norm);
     const now = new Date().toISOString();
+    const extractedRefs = includeRefs
+      ? result.references.map(candidateToExtractedReference)
+      : [];
 
     let primaryPaper: Paper;
     let baseList = papers;
@@ -2165,6 +2195,10 @@ export default function App() {
         tags: existing.tags.length ? existing.tags : result.paper.tags,
         notes: existing.notes,
         summary: existing.summary,
+        citedRefs: includeRefs
+          ? mergeExtractedReferences(existing.citedRefs, extractedRefs)
+          : existing.citedRefs,
+        citingRefs: existing.citingRefs,
         localPdfId: existing.localPdfId,
         localPdfName: existing.localPdfName,
         localPdfSize: existing.localPdfSize,
@@ -2175,6 +2209,7 @@ export default function App() {
     } else {
       primaryPaper = {
         ...result.paper,
+        citedRefs: includeRefs ? mergeExtractedReferences([], extractedRefs) : undefined,
         folderId: targetFolderId || 'folder-inbox',
         addedAt: now,
         crawlDepth: 0,
@@ -2183,16 +2218,15 @@ export default function App() {
       baseList = [primaryPaper, ...papers];
     }
 
-    const { newPapersBatch, newEdgesBatch } = includeRefs
-      ? mergeReferencesForPaper(primaryPaper, result.references, baseList)
-      : { newPapersBatch: [] as Paper[], newEdgesBatch: [] as GraphEdge[] };
+    const newEdgesBatch = includeRefs
+      ? linkExistingReferencesForPaper(primaryPaper, extractedRefs, baseList, 'cites')
+      : [];
 
-    setPapers(dedupeById([...baseList, ...newPapersBatch]));
+    setPapers(dedupeById(baseList));
     if (newEdgesBatch.length > 0) {
       setEdges((prev) => dedupeById([...prev, ...newEdgesBatch]));
     }
     syncPaperIfSignedIn(primaryPaper);
-    newPapersBatch.forEach((p) => syncPaperIfSignedIn(p));
     newEdgesBatch.forEach((e) => syncEdgeIfSignedIn(e));
     setSelectedPaperId(primaryPaper.id);
     setGraphFocusPaperId(primaryPaper.id);
@@ -2202,71 +2236,197 @@ export default function App() {
     }
     showToast(
       `${existing ? 'Updated' : 'Imported'} DOI record${
-        includeRefs ? ` and linked ${newEdgesBatch.length} references` : ''
+        includeRefs
+          ? ` (${extractedRefs.length} references saved under Cites, ${newEdgesBatch.length} library links matched)`
+          : ''
       }.`
     );
+    if (normalizeDoi(primaryPaper.doi)) {
+      void fetchDoiRef.current?.(primaryPaper, { silent: true, onlyCitedBy: true });
+    }
   };
 
-  const handleFetchFromDoi = async (paper: Paper) => {
-    if (!paper.doi) return;
+  const handleFetchFromDoi = async (
+    paper: Paper,
+    options?: { silent?: boolean; onlyCitedBy?: boolean }
+  ) => {
+    const silent = Boolean(options?.silent);
+    const onlyCitedBy = Boolean(options?.onlyCitedBy);
+    const hasDoi = Boolean(normalizeDoi(paper.doi));
+    const hasOa = Boolean(paper.openAlexId);
+    if (!hasDoi && !hasOa) return;
     setFetchingDoiId(paper.id);
     try {
-      const result = await enrichPaperFromDoi(
-        paper.doi,
-        15,
-        undefined,
-        settings.apiKeys.semanticScholarApiKey
-      );
-      const updatedPaper: Paper = {
-        ...paper,
-        title: result.paper.title || paper.title,
-        authors: result.paper.authors.length ? result.paper.authors : paper.authors,
-        year: result.paper.year || paper.year,
-        venue: result.paper.venue || paper.venue,
-        volume: result.paper.volume || paper.volume,
-        issue: result.paper.issue || paper.issue,
-        pages: result.paper.pages || paper.pages,
-        citationCount: Math.max(paper.citationCount, result.paper.citationCount),
-        referenceCount: Math.max(paper.referenceCount || 0, result.paper.referenceCount || 0),
-        pdfUrl: paper.pdfUrl || result.paper.pdfUrl,
-        isOpenAccess: Boolean(paper.isOpenAccess || result.paper.isOpenAccess),
-        openAlexId: paper.openAlexId || result.paper.openAlexId,
-        referencedWorks: result.paper.referencedWorks?.length
-          ? result.paper.referencedWorks
-          : paper.referencedWorks,
-        concepts: result.paper.concepts?.length ? result.paper.concepts : paper.concepts,
-        abstract: !isPlaceholderAbstract(result.paper.abstract)
-          ? result.paper.abstract
-          : paper.abstract,
-        updatedAt: new Date().toISOString(),
-      };
+      let enrichedFields: Partial<Paper> = {};
+      let citesEntries: ExtractedReference[] = [];
+      let citingEntries: ExtractedReference[] = [];
+      const sourcesUsed: string[] = [];
 
-      const nextList = papers.map((p) => (p.id === paper.id ? updatedPaper : p));
-      const { newPapersBatch, newEdgesBatch } = mergeReferencesForPaper(
-        updatedPaper,
-        result.references,
-        nextList
-      );
+      if (hasDoi && paper.doi && !onlyCitedBy) {
+        const result = await enrichPaperFromDoi(
+          paper.doi,
+          40,
+          undefined,
+          settings.apiKeys.semanticScholarApiKey
+        );
+        citesEntries = result.references.map(candidateToExtractedReference);
+        sourcesUsed.push(...result.sourcesUsed);
+        enrichedFields = {
+          title: result.paper.title || paper.title,
+          authors: result.paper.authors.length ? result.paper.authors : paper.authors,
+          year: result.paper.year || paper.year,
+          venue: result.paper.venue || paper.venue,
+          volume: result.paper.volume || paper.volume,
+          issue: result.paper.issue || paper.issue,
+          pages: result.paper.pages || paper.pages,
+          citationCount: Math.max(paper.citationCount, result.paper.citationCount),
+          referenceCount: Math.max(paper.referenceCount || 0, result.paper.referenceCount || 0),
+          pdfUrl: paper.pdfUrl || result.paper.pdfUrl,
+          isOpenAccess: Boolean(paper.isOpenAccess || result.paper.isOpenAccess),
+          openAlexId: paper.openAlexId || result.paper.openAlexId,
+          referencedWorks: result.paper.referencedWorks?.length
+            ? result.paper.referencedWorks
+            : paper.referencedWorks,
+          concepts: result.paper.concepts?.length ? result.paper.concepts : paper.concepts,
+          abstract: !isPlaceholderAbstract(result.paper.abstract)
+            ? result.paper.abstract
+            : paper.abstract,
+        };
+      }
 
-      setPapers(dedupeById([...nextList, ...newPapersBatch]));
+      const probePaper: Paper = { ...paper, ...enrichedFields };
+
+      // Also fetch incoming "Cited by" works (and outgoing OpenAlex refs if DOI was missing)
+      try {
+        const citedByRes = await refreshCitedByForPaper(probePaper, 40);
+        if (citedByRes) {
+          citingEntries = citedByRes.citingWorks.map(candidateToExtractedReference);
+          enrichedFields = {
+            ...enrichedFields,
+            openAlexId: enrichedFields.openAlexId || paper.openAlexId || citedByRes.openAlexId,
+            citationCount: Math.max(
+              paper.citationCount,
+              enrichedFields.citationCount || 0,
+              citedByRes.citationCount
+            ),
+            referencedWorks:
+              citedByRes.referencedWorks.length >=
+              (enrichedFields.referencedWorks?.length || paper.referencedWorks?.length || 0)
+                ? citedByRes.referencedWorks
+                : enrichedFields.referencedWorks || paper.referencedWorks,
+          };
+          if (!sourcesUsed.includes('OpenAlex')) sourcesUsed.push('OpenAlex');
+        }
+        if (
+          !onlyCitedBy &&
+          citesEntries.length === 0 &&
+          (enrichedFields.openAlexId || paper.openAlexId || paper.doi)
+        ) {
+          const oaRefs = await fetchOpenAlexReferences({ ...probePaper, ...enrichedFields }, 40);
+          citesEntries = oaRefs.map(candidateToExtractedReference);
+        }
+      } catch {
+        // Non-fatal: still keep metadata / Cites obtained above
+      }
+
+      let finalUpdated: Paper | undefined;
+      const nowIso = new Date().toISOString();
+      const applyMerge = (base: Paper): Paper => ({
+        ...base,
+        ...enrichedFields,
+        // Preserve fields that may have been updated concurrently since fetch began
+        folderId: base.folderId,
+        notes: base.notes,
+        summary: base.summary,
+        tags: base.tags,
+        isNew: base.isNew,
+        localPdfId: base.localPdfId || enrichedFields.localPdfId,
+        localPdfName: base.localPdfName || enrichedFields.localPdfName,
+        localPdfSize: base.localPdfSize || enrichedFields.localPdfSize,
+        pdfUrl: base.pdfUrl || enrichedFields.pdfUrl,
+        isOpenAccess: Boolean(base.isOpenAccess || enrichedFields.isOpenAccess),
+        citationCount: Math.max(base.citationCount, enrichedFields.citationCount || 0),
+        referenceCount: Math.max(base.referenceCount || 0, enrichedFields.referenceCount || 0),
+        abstract:
+          enrichedFields.abstract && !isPlaceholderAbstract(enrichedFields.abstract)
+            ? enrichedFields.abstract
+            : base.abstract,
+        citedRefs:
+          citesEntries.length > 0
+            ? mergeExtractedReferences(base.citedRefs, citesEntries)
+            : base.citedRefs,
+        citingRefs:
+          citingEntries.length > 0
+            ? mergeExtractedReferences(base.citingRefs, citingEntries)
+            : base.citingRefs,
+        updatedAt: nowIso,
+      });
+
+      const currentLatest = latestStateRef.current.papers;
+      const hasInLatest = currentLatest.some((p) => p.id === paper.id);
+      const nextSnapshot = hasInLatest
+        ? currentLatest.map((p) => {
+            if (p.id === paper.id) {
+              finalUpdated = applyMerge(p);
+              return finalUpdated;
+            }
+            return p;
+          })
+        : (() => {
+            finalUpdated = applyMerge(paper);
+            return dedupeById([finalUpdated, ...currentLatest]);
+          })();
+
+      setPapers((prev) => {
+        if (prev.some((p) => p.id === paper.id)) {
+          return prev.map((p) => (p.id === paper.id ? applyMerge(p) : p));
+        }
+        return prev;
+      });
+
+      const resolvedPaper = finalUpdated || applyMerge(paper);
+      const newCitesEdges = linkExistingReferencesForPaper(
+        resolvedPaper,
+        resolvedPaper.citedRefs || [],
+        nextSnapshot,
+        'cites'
+      );
+      const newCitedByEdges = linkExistingReferencesForPaper(
+        resolvedPaper,
+        resolvedPaper.citingRefs || [],
+        nextSnapshot,
+        'citedBy'
+      );
+      const newEdgesBatch = dedupeById([...newCitesEdges, ...newCitedByEdges]);
+
       if (newEdgesBatch.length > 0) {
         setEdges((prev) => dedupeById([...prev, ...newEdgesBatch]));
       }
-      syncPaperIfSignedIn(updatedPaper);
-      newPapersBatch.forEach((p) => syncPaperIfSignedIn(p));
+      syncPaperIfSignedIn(resolvedPaper);
       newEdgesBatch.forEach((e) => syncEdgeIfSignedIn(e));
-      if (updatedPaper.pdfUrl && !updatedPaper.localPdfId) {
-        void autoAttachAndIndexPdf(updatedPaper);
+      if (!onlyCitedBy && resolvedPaper.pdfUrl && !resolvedPaper.localPdfId) {
+        void autoAttachAndIndexPdf(resolvedPaper);
       }
-      showToast(
-        `Loaded metadata (${result.sourcesUsed.join(' + ')}): ${newPapersBatch.length} new references, ${newEdgesBatch.length} links.`
-      );
+      if (!silent) {
+        showToast(
+          `Read citations (${sourcesUsed.join(' + ') || 'OpenAlex'}): ${citesEntries.length} Cites, ${citingEntries.length} Cited by (${newEdgesBatch.length} library links matched).`
+        );
+      } else if (citesEntries.length > 0 || citingEntries.length > 0) {
+        showToast(
+          `Auto-fetched DOI: ${citesEntries.length} Cites, ${citingEntries.length} Cited by${
+            newEdgesBatch.length > 0 ? ` (${newEdgesBatch.length} linked)` : ''
+          }.`
+        );
+      }
     } catch (err: unknown) {
-      showToast(err instanceof Error ? err.message : 'Could not load DOI metadata.', 'error');
+      if (!silent) {
+        showToast(err instanceof Error ? err.message : 'Could not load citation metadata.', 'error');
+      }
     } finally {
-      setFetchingDoiId(null);
+      setFetchingDoiId((prev) => (prev === paper.id ? null : prev));
     }
   };
+  fetchDoiRef.current = handleFetchFromDoi;
 
   const handleFetchAbstractFromDoi = async (paper: Paper, customDoi?: string): Promise<boolean> => {
     const rawDoi = (customDoi ?? paper.doi ?? '').trim();
@@ -2331,28 +2491,8 @@ export default function App() {
         return;
       }
 
-      const refCandidates: Omit<Paper, 'folderId' | 'addedAt'>[] = result.references.map((ref, idx) => {
-        const normDoi = normalizeDoi(ref.doi);
-        const rawKey = normDoi || `${ref.title}|${ref.authors.join(',')}|${ref.year || ''}|${idx}`;
-        const slug = rawKey.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 22);
-        return {
-          id: `pdf-ref-${slug}_${stableShortHash(rawKey)}`,
-          title: ref.title,
-          authors: ref.authors.length
-            ? ref.authors.map((name) => ({ name }))
-            : [{ name: 'Unknown Author' }],
-          year: ref.year || paper.year || new Date().getFullYear(),
-          venue: ref.venue || 'Extracted from PDF',
-          doi: normDoi,
-          abstract: 'Extracted from PDF bibliography. Use "Fetch from DOI" or Search to load the full abstract.',
-          citationCount: 0,
-          source: 'pdf',
-          tags: ['PDF Reference'],
-        };
-      });
-
       // Optionally also attach the uploaded PDF if this paper didn't have a local PDF yet
-      let updatedParent = paper;
+      let updatedParent: Paper = paper;
       if (uploadedFile && !paper.localPdfId) {
         const pdfId = `pdf-${paper.id}-${Date.now()}`;
         const pdfName = formatPdfFilename(paper.title || uploadedFile.name, paper.year);
@@ -2364,53 +2504,43 @@ export default function App() {
           localPdfName: pdfName,
           localPdfSize: uploadedFile.size,
           isOpenAccess: true,
-          updatedAt: new Date().toISOString(),
         };
       }
 
-      // Keep summary.extractedCitations synced if paper already has a summary
-      if (updatedParent.summary) {
-        const existingKeys = new Set(
-          (updatedParent.summary.extractedCitations || []).map(
-            (c) => normalizeDoi(c.doi) || c.title.toLowerCase().replace(/[^a-z0-9]/g, '')
-          )
-        );
-        const extraCitations = result.references.filter((c) => {
-          const key = normalizeDoi(c.doi) || c.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (!key || existingKeys.has(key)) return false;
-          existingKeys.add(key);
-          return true;
-        });
-        if (extraCitations.length > 0) {
-          updatedParent = {
-            ...updatedParent,
-            summary: {
-              ...updatedParent.summary,
-              extractedCitations: [
-                ...(updatedParent.summary.extractedCitations || []),
-                ...extraCitations,
-              ],
-            },
-          };
-        }
-      }
+      const mergedCitedRefs = mergeExtractedReferences(updatedParent.citedRefs, result.references);
+      updatedParent = {
+        ...updatedParent,
+        citedRefs: mergedCitedRefs,
+        updatedAt: new Date().toISOString(),
+        ...(updatedParent.summary
+          ? {
+              summary: {
+                ...updatedParent.summary,
+                extractedCitations: mergeExtractedReferences(
+                  updatedParent.summary.extractedCitations,
+                  result.references
+                ),
+              },
+            }
+          : {}),
+      };
 
       const nextList = papers.map((p) => (p.id === paper.id ? updatedParent : p));
-      const { newPapersBatch, newEdgesBatch } = mergeReferencesForPaper(
+      const newEdgesBatch = linkExistingReferencesForPaper(
         updatedParent,
-        refCandidates,
-        nextList
+        result.references,
+        nextList,
+        'cites'
       );
 
-      setPapers(dedupeById([...nextList, ...newPapersBatch]));
+      setPapers(nextList);
       if (newEdgesBatch.length > 0) {
         setEdges((prev) => dedupeById([...prev, ...newEdgesBatch]));
       }
       syncPaperIfSignedIn(updatedParent);
-      newPapersBatch.forEach((p) => syncPaperIfSignedIn(p));
       newEdgesBatch.forEach((e) => syncEdgeIfSignedIn(e));
       showToast(
-        `Extracted ${result.references.length} references from PDF (${newPapersBatch.length} new, ${newEdgesBatch.length} citation links added).`
+        `Read ${result.references.length} references from PDF into Cites (${newEdgesBatch.length} library links matched; no papers auto-imported).`
       );
     } catch (err: unknown) {
       showToast(
@@ -2429,23 +2559,30 @@ export default function App() {
     doi?: string,
     parentPaperId?: string,
     targetFolderId?: string,
-    openInReader = false
+    openInReader = false,
+    direction: 'cites' | 'citedBy' = 'cites',
+    venue?: string,
+    openAlexId?: string
   ) => {
     const validTargetFolder =
       targetFolderId && folders.some((f) => f.id === targetFolderId) ? targetFolderId : undefined;
     const norm = normalizeDoi(doi);
+    const cleanOa = openAlexId ? openAlexId.replace('https://openalex.org/', '').trim() : undefined;
     const existing = papers.find(
       (p) =>
+        (cleanOa && p.openAlexId?.replace('https://openalex.org/', '') === cleanOa) ||
         (norm && normalizeDoi(p.doi) === norm) ||
         p.title.toLowerCase().trim() === title.toLowerCase().trim()
     );
     if (existing) {
       if (parentPaperId && parentPaperId !== existing.id) {
-        const edgeId = `cit-${parentPaperId}-${existing.id}`;
+        const sourceId = direction === 'cites' ? parentPaperId : existing.id;
+        const targetId = direction === 'cites' ? existing.id : parentPaperId;
+        const edgeId = `cit-${sourceId}-${targetId}`;
         const newEdge: GraphEdge = {
           id: edgeId,
-          source: parentPaperId,
-          target: existing.id,
+          source: sourceId,
+          target: targetId,
           type: 'citation',
           weight: 1,
           label: 'cites',
@@ -2469,19 +2606,20 @@ export default function App() {
     const cat = validTargetFolder
       ? { folderId: validTargetFolder }
       : categorizePaperFallback({ title, abstract: '', tags: [] }, folders);
-    const newId = `ref-${Date.now().toString(36)}`;
+    const newId = cleanOa ? `oa-${cleanOa}` : `ref-${Date.now().toString(36)}`;
     const newPaper: Paper = {
       id: newId,
       title,
       authors: authors.length ? authors.map((name) => ({ name })) : [{ name: 'Unknown Author' }],
       year: year || new Date().getFullYear(),
       doi: norm,
-      venue: 'Extracted Reference',
-      abstract: 'Added from structured AI citation extraction. Run Search or Crawl to enrich metadata.',
+      openAlexId: cleanOa,
+      venue: venue || (direction === 'citedBy' ? 'Citing Paper' : 'Referenced Work'),
+      abstract: 'Added manually from Cites / Cited by list. Click "Fetch DOI" to load full metadata and abstract.',
       citationCount: 0,
-      source: 'manual',
+      source: cleanOa ? 'openalex' : 'manual',
       folderId: cat.folderId,
-      tags: ['Extracted Reference'],
+      tags: [direction === 'citedBy' ? 'Cited By' : 'Reference'],
       addedAt: new Date().toISOString(),
       crawlDepth: 1,
       isNew: !openInReader,
@@ -2489,10 +2627,12 @@ export default function App() {
     setPapers((prev) => dedupeById([...prev, newPaper]));
     syncPaperIfSignedIn(newPaper);
     if (parentPaperId) {
+      const sourceId = direction === 'cites' ? parentPaperId : newId;
+      const targetId = direction === 'cites' ? newId : parentPaperId;
       const newEdge: GraphEdge = {
-        id: `cit-${parentPaperId}-${newId}`,
-        source: parentPaperId,
-        target: newId,
+        id: `cit-${sourceId}-${targetId}`,
+        source: sourceId,
+        target: targetId,
         type: 'citation',
         weight: 1,
         label: 'cites',
@@ -2502,7 +2642,10 @@ export default function App() {
     }
     if (openInReader) handleSelectPaper(newId);
     const folderName = folders.find((f) => f.id === cat.folderId)?.name || 'folder';
-    showToast(`Added extracted reference to "${folderName}" and linked citation edge.`);
+    showToast(`Added "${title.slice(0, 40)}" to "${folderName}" and linked citation edge.`);
+    if (normalizeDoi(newPaper.doi)) {
+      void fetchDoiRef.current?.(newPaper, { silent: true });
+    }
   };
 
   const handleExportBackup = async () => {
@@ -3234,8 +3377,6 @@ export default function App() {
         onReconnectDrive={() => void handleReconnectDrive()}
         batchState={batchState}
         citedByState={citedByState}
-        importTopCiting={importTopCiting}
-        onChangeImportTopCiting={setImportTopCiting}
         includePdfsInBackup={includePdfsInBackup}
         onChangeIncludePdfsInBackup={setIncludePdfsInBackup}
         zipProgress={zipProgress}

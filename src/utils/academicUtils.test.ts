@@ -30,6 +30,8 @@ import {
   stripDataUrlPrefix,
   hasPdfMagicHeader,
   isLikelyValidPdfBytes,
+  mergeExtractedReferences,
+  candidateToExtractedReference,
 } from './academicUtils';
 import type { GraphEdge, NotesReportSummary, Paper, TopicFolder } from '../types/scholar';
 
@@ -452,4 +454,50 @@ test('formatPdfFilename caps total length to 60 characters including title start
   assert.equal(noYear.length, 60);
   assert.ok(noYear.endsWith('.pdf'));
 });
+
+test('mergeExtractedReferences deduplicates by DOI, OpenAlex ID, and title while enriching fields', () => {
+  const merged = mergeExtractedReferences(
+    [
+      {
+        title: 'Track Geometry Degradation Model',
+        authors: ['A. Smith'],
+        doi: '10.1000/track.1',
+      },
+      {
+        title: 'Rail Inspection Scheduling',
+        authors: ['B. Jones'],
+        openAlexId: 'https://openalex.org/W999',
+      },
+    ],
+    [
+      {
+        title: 'Track Geometry Degradation Model',
+        authors: ['A. Smith', 'C. Lee'],
+        year: 2023,
+        venue: 'Railway Eng.',
+        doi: 'https://doi.org/10.1000/track.1',
+      },
+      candidateToExtractedReference({
+        title: 'Rail Inspection Scheduling',
+        authors: [{ name: 'B. Jones' }],
+        year: 2024,
+        openAlexId: 'W999',
+      }),
+      {
+        title: 'New Citing Paper',
+        authors: ['D. Novak'],
+        year: 2025,
+      },
+    ]
+  );
+
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].year, 2023);
+  assert.equal(merged[0].venue, 'Railway Eng.');
+  assert.deepEqual(merged[0].authors, ['A. Smith', 'C. Lee']);
+  assert.equal(merged[1].year, 2024);
+  assert.equal(merged[1].openAlexId, 'W999');
+  assert.equal(merged[2].title, 'New Citing Paper');
+});
+
 

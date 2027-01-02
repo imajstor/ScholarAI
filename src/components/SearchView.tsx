@@ -65,6 +65,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
   const detected = useMemo(() => detectQueryType(query), [query]);
 
+  const libraryIdSet = useMemo(
+    () => new Set(libraryPapers.map((p) => p.id)),
+    [libraryPapers]
+  );
+
   const libraryDoiSet = useMemo(() => {
     const s = new Set<string>();
     for (const p of libraryPapers) {
@@ -79,6 +84,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   }, [libraryPapers]);
 
   const isInLibrary = (candidate: Omit<Paper, 'folderId' | 'addedAt'>) => {
+    if (libraryIdSet.has(candidate.id)) return true;
     const d = normalizeDoi(candidate.doi);
     if (d && libraryDoiSet.has(d)) return true;
     return libraryTitleSet.has(candidate.title.toLowerCase().replace(/[^a-z0-9]/g, ''));
