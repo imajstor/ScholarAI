@@ -41,6 +41,25 @@ import {
 
 type SearchCandidate = Omit<Paper, 'folderId' | 'addedAt'>;
 
+const API_BASE_URL = String(import.meta.env?.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+export function buildApiUrl(apiPath: string): string {
+  const normalized = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+function formatApiError(res: Response, data: Record<string, unknown>, fallback: string): string {
+  if (typeof data.error === 'string' && data.error.trim()) {
+    return data.error;
+  }
+  if (res.status === 405 && !API_BASE_URL) {
+    return `${fallback} (HTTP 405). GitHub Pages only hosts static files and cannot run the backend /api/* routes (Gemini AI / PDF proxy). Deploy server.ts to a Node host (e.g. Render, Railway, or Cloud Run) and set VITE_API_BASE_URL.`;
+  }
+  return `${fallback} with HTTP ${res.status}`;
+}
+
 interface OpenAlexWork {
   id?: string;
   doi?: string;
@@ -237,14 +256,14 @@ async function searchBackendConnector(
   doi: string | undefined,
   apiKey: string
 ): Promise<SearchCandidate[]> {
-  const res = await fetch('/api/search/connector', {
+  const res = await fetch(buildApiUrl('/api/search/connector'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source, query, doi, apiKey, limit: 8 }),
   });
-  const payload = await res.json();
+  const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(payload.error || `${source} search failed`);
+    throw new Error(formatApiError(res, payload, `${source} search failed`));
   }
 
   if (source === 'semanticscholar') {
@@ -506,7 +525,7 @@ export async function fetchSemanticScholarReferences(
   signal?: AbortSignal
 ): Promise<SearchCandidate[]> {
   if (!paper.doi) return [];
-  const res = await fetch('/api/crawl/semanticscholar', {
+  const res = await fetch(buildApiUrl('/api/crawl/semanticscholar'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ doi: normalizeDoi(paper.doi), apiKey, limit: maxCount }),
@@ -873,7 +892,7 @@ export async function requestGeminiSummary(paper: Paper, fullText?: string): Pro
     }
   }
 
-  const res = await fetch('/api/ai/summarize', {
+  const res = await fetch(buildApiUrl('/api/ai/summarize'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -890,7 +909,7 @@ export async function requestGeminiSummary(paper: Paper, fullText?: string): Pro
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Summarization failed with HTTP ${res.status}`);
+    throw new Error(formatApiError(res, data, 'Summarization failed'));
   }
   return data.summary as AISummary;
 }
@@ -899,7 +918,7 @@ export async function requestGeminiCategorization(
   paper: Pick<Paper, 'title' | 'abstract' | 'concepts'>,
   folders: TopicFolder[]
 ): Promise<{ folderId: string; suggestedTags: string[]; rationale?: string }> {
-  const res = await fetch('/api/ai/categorize', {
+  const res = await fetch(buildApiUrl('/api/ai/categorize'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -911,7 +930,7 @@ export async function requestGeminiCategorization(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || 'Gemini categorization unavailable');
+    throw new Error(formatApiError(res, data, 'Gemini categorization unavailable'));
   }
   return data;
 }
@@ -927,7 +946,7 @@ export async function requestGeminiNotesReport(
   entries: NotesReportEntry[],
   options: NotesReportOptions = {}
 ): Promise<NotesReportSummary> {
-  const res = await fetch('/api/ai/summarize-notes', {
+  const res = await fetch(buildApiUrl('/api/ai/summarize-notes'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -940,7 +959,7 @@ export async function requestGeminiNotesReport(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Notes summarization failed with HTTP ${res.status}`);
+    throw new Error(formatApiError(res, data, 'Notes summarization failed'));
   }
   return data.summary as NotesReportSummary;
 }
@@ -982,7 +1001,7 @@ export async function extractReferencesFromPdf(
     throw new Error('No PDF attached to this paper. Upload a PDF file to extract references.');
   }
 
-  const res = await fetch('/api/ai/extract-references', {
+  const res = await fetch(buildApiUrl('/api/ai/extract-references'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -994,7 +1013,7 @@ export async function extractReferencesFromPdf(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `PDF reference extraction failed with HTTP ${res.status}`);
+    throw new Error(formatApiError(res, data, 'PDF reference extraction failed'));
   }
   return {
     references: Array.isArray(data.references) ? (data.references as ExtractedReference[]) : [],
@@ -1055,7 +1074,7 @@ export async function readPdfWithGemini(
     throw new Error('No PDF source available for text extraction.');
   }
 
-  const res = await fetch('/api/ai/read-pdf', {
+  const res = await fetch(buildApiUrl('/api/ai/read-pdf'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1067,7 +1086,7 @@ export async function readPdfWithGemini(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `PDF read failed with HTTP ${res.status}`);
+    throw new Error(formatApiError(res, data, 'PDF read failed'));
   }
   return {
     metadata: data.metadata,
@@ -1081,7 +1100,7 @@ export async function downloadOaPdfBlob(
 ): Promise<{ blob: Blob; size: number } | null> {
   if (!pdfUrl || !/^https?:\/\//i.test(pdfUrl)) return null;
   try {
-    const res = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(pdfUrl)}`);
+    const res = await fetch(buildApiUrl(`/api/pdf/proxy?url=${encodeURIComponent(pdfUrl)}`));
     if (!res.ok) return null;
     const blob = await res.blob();
     if (blob.size < 1024 || blob.size > 20 * 1024 * 1024) return null;
@@ -1134,7 +1153,7 @@ export async function downloadSinglePdf(paper: Paper): Promise<DownloadedPdfResu
   if (!paper.pdfUrl) {
     throw new Error('No open-access or local PDF is attached to this paper.');
   }
-  const proxyRes = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(paper.pdfUrl)}`);
+  const proxyRes = await fetch(buildApiUrl(`/api/pdf/proxy?url=${encodeURIComponent(paper.pdfUrl)}`));
   if (!proxyRes.ok) {
     const errBody = await proxyRes.json().catch(() => ({}));
     throw new Error(
@@ -1529,7 +1548,7 @@ export async function exportLibraryAsCategorizedZip(
     if (paper.pdfUrl && paper.isOpenAccess) {
       onProgress?.(`Fetching OA PDF (${i + 1}/${papers.length}): ${paper.title.slice(0, 32)}…`);
       try {
-        const res = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(paper.pdfUrl)}`);
+        const res = await fetch(buildApiUrl(`/api/pdf/proxy?url=${encodeURIComponent(paper.pdfUrl)}`));
         if (res.ok) {
           const contentType = res.headers.get('content-type') || '';
           if (contentType.includes('pdf') || contentType.includes('octet-stream')) {
